@@ -55,9 +55,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Deep enough to diff against upstream main in the next step; a full clone of
-          # this repository is minutes of transfer for no benefit.
-          fetch-depth: 50
+          # Shallow is enough: the gate below fetches the single base commit it diffs
+          # against, and `git diff A B` needs only those two trees. A full clone of this
+          # repository is 111 MB for no benefit.
+          fetch-depth: 1
 
       - uses: actions/setup-go@v5
         with:
@@ -74,15 +75,25 @@ jobs:
           set -euo pipefail
           # This project's first rule. A release that broke it would be shipping a fork
           # while claiming not to, so the build refuses rather than a reviewer catching it.
+          #
+          # AGAINST THE RECORDED BASE, not against current upstream main. An earlier
+          # version diffed against main as it stands today and failed immediately:
+          # upstream had changed codeql.yaml, scorecard.yaml and spellcheck_action.yml
+          # after this branch's base, and those showed up as OUR modifications. Upstream
+          # moves roughly sixty commits a day, so that check could only ever pass on the
+          # day the branch was cut.
+          base=$(cat .upstream-base)
           cd ..
-          git fetch --no-tags --depth=50 https://github.com/rossoctl/cortex.git main
-          changed=$(git diff --name-only --diff-filter=MD FETCH_HEAD -- . ':!cortex-portable' || true)
+          # One commit, not a history: `git diff A B` needs only the two trees.
+          git fetch --no-tags --depth=1 https://github.com/rossoctl/cortex.git "$base"
+          changed=$(git diff --name-only --diff-filter=MD "$base" HEAD -- . ':!cortex-portable' || true)
           if [ -n "$changed" ]; then
-            echo "::error::this tree modifies or deletes files of upstream cortex:"
-            printf '%s\n' "$changed"
+            echo "::error::relative to the recorded base ($base) this tree modifies or deletes files of upstream cortex:"
+            printf '  %s\n' "$changed"
+            echo "::error::Either a change belongs under cortex-portable/, or this branch was rebased and cortex-portable/.upstream-base needs updating to the new base commit."
             exit 1
           fi
-          echo "no existing upstream file is modified or deleted"
+          echo "no existing upstream file is modified or deleted, relative to $base"
 
       - name: Check
         run: |
