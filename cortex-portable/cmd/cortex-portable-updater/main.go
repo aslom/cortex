@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aslom/cortex-portable/internal/cliflags"
 	"github.com/aslom/cortex-portable/internal/release"
 	"github.com/aslom/cortex-portable/internal/updater"
 	"github.com/aslom/cortex-portable/internal/version"
@@ -81,6 +82,12 @@ artifact, so a SHA-256 match proves the download was not corrupted. It does not 
 provenance: anyone who can publish a release satisfies it. cortex's own installer has
 the same property.
 `
+
+// knownFlags is what Suggest matches a typo against, and what the short error lists.
+// Kept beside the parser so a new flag added below without a line here shows up as a
+// flag the error message does not know about.
+var knownFlags = []string{"--target", "--check", "--ref", "--restart", "--force",
+	"--min-age", "--keep-backup", "--yes", "--version", "--help"}
 
 type opts struct {
 	target     string
@@ -151,7 +158,12 @@ func run(args []string) int {
 			fmt.Print(usage)
 			return 0
 		default:
-			fmt.Fprintf(os.Stderr, "cortex-portable-updater: unknown flag %s\n\n%s", a, usage)
+			// The suggestion, and NOT the whole usage block: a mistyped flag used to
+			// print one useful line followed by twenty-five of help, which scrolled the
+			// useful one off the top and made a typo look like the flag failing.
+			fmt.Fprintf(os.Stderr, "cortex-portable-updater: %s\n\n  flags: %s\n"+
+				"  `cortex-portable-updater --help` for what each one does.\n",
+				cliflags.Suggest(a, knownFlags), cliflags.Known(knownFlags))
 			return 2
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/aslom/cortex-portable/internal/clientenv"
+	"github.com/aslom/cortex-portable/internal/cliflags"
 	"github.com/aslom/cortex-portable/internal/live"
 	"github.com/aslom/cortex-portable/internal/livenames"
 	"github.com/aslom/cortex-portable/internal/view"
@@ -151,7 +152,12 @@ func run(args []string) int {
 		fmt.Print(usageText())
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "cortex-portable: unknown command %q\n\n%s", cmd, usageText())
+		// A mistyped COMMAND still prints the usage, because the command list is short
+		// and is the thing a reader needs; a mistyped FLAG does not, because the flag
+		// list is long and buries the error.
+		fmt.Fprintf(os.Stderr, "cortex-portable: %s\n\n%s",
+			cliflags.Suggest(cmd, []string{"run", "env", "exec", "export", "agentop",
+				"observe", "rm", "version", "help"}), usageText())
 		return 2
 	}
 }
@@ -200,7 +206,8 @@ func cmdRun(args []string) int {
 			fmt.Print(usageText())
 			return 0
 		default:
-			return usageErr("run: unknown flag " + a)
+			return flagErr("run", a, []string{"--dir", "--yes", "--upstream-ca",
+				"--bridge-port", "--help"})
 		}
 	}
 	// Recorded in the descriptor so an updater's --restart reproduces this server
@@ -334,7 +341,8 @@ func cmdExport(args []string) int {
 			fmt.Print(usageText())
 			return 0
 		default:
-			return usageErr("export: unknown flag " + a)
+			return flagErr("export", a, []string{"--since", "--session",
+				"--with-tool-calls", "--help"})
 		}
 	}
 	t, err := clientenv.Find(mustCwd(), homeDir())
@@ -416,7 +424,7 @@ func cmdObserve(args []string) int {
 			fmt.Print(usageText())
 			return 0
 		default:
-			return usageErr("observe: unknown flag " + a)
+			return flagErr("observe", a, []string{"--endpoint", "--no-save-prefs", "--help"})
 		}
 	}
 	// Find the portable directory for the preferences file. A failure is not fatal:
@@ -452,7 +460,7 @@ func cmdRm(args []string) int {
 		case strings.HasPrefix(a, "--dir="):
 			opt.Dir = strings.TrimPrefix(a, "--dir=")
 		default:
-			return usageErr("rm: unknown flag " + a)
+			return flagErr("rm", a, []string{"--dir", "--yes", "--help"})
 		}
 	}
 	err := live.Remove(opt, mustCwd(), homeDir(), os.Stdout, os.Stdin)
@@ -555,6 +563,13 @@ func absExisting(p string) (string, error) {
 func usageErr(msg string) int {
 	fmt.Fprintf(os.Stderr, "cortex-portable: %s\n\nRun `%s help` for usage.\n", msg, livenames.Self())
 	return 2
+}
+
+// flagErr is usageErr for an unrecognised flag, with a suggestion when one is close.
+// Separate from usageErr because a typo and a misuse want different answers: a typo
+// wants the nearest flag, and a misuse wants the explanation usageErr's caller wrote.
+func flagErr(where, flag string, known []string) int {
+	return usageErr(where + ": " + cliflags.Suggest(flag, known) + "\n  flags: " + cliflags.Known(known))
 }
 
 func fail(err error) int {

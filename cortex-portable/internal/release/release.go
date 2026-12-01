@@ -40,10 +40,23 @@ import (
 	"time"
 )
 
-// Repo is where releases come from. Overridable for tests, which stand up a local
+// Repo is where releases come from: owner/name on GitHub.
+//
+// It is the REPOSITORY, not the module path, and the two differ here. cortex-portable is
+// a directory inside a fork of rossoctl/cortex rather than a repository of its own —
+// that is what lets it add no file outside its own directory — so its releases are
+// published on that fork. Defaulting this to the module path produced a 404 against a
+// repository that does not exist, which is the kind of mistake that only shows up when
+// somebody runs the thing.
+//
+// Override at build time for a different fork:
+//
+//	go build -ldflags "-X github.com/aslom/cortex-portable/internal/release.Repo=you/cortex"
+//
+// GitHubBase and APIBase are vars for the end-to-end test, which stands up a local
 // server rather than reaching GitHub.
 var (
-	Repo       = "aslom/cortex-portable"
+	Repo       = "aslom/cortex"
 	GitHubBase = "https://github.com"
 	APIBase    = "https://api.github.com"
 )

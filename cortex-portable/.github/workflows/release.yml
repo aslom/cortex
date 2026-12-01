@@ -108,6 +108,10 @@ jobs:
           GOWORK=off go test -tags "$(cat .build-tags)" -p 1 -count=1 ./...
 
       - name: Build every platform
+        # NOTE: internal/release.Repo defaults to the fork that holds these releases.
+        # If you publish from a different repository, add
+        #   -X github.com/aslom/cortex-portable/internal/release.Repo=${{ github.repository }}
+        # to the updater's ldflags below so the binary looks where it was published.
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -128,7 +132,8 @@ jobs:
               -tags "$(cat .build-tags)" -trimpath -ldflags="$ldflags" \
               -o "dist/cortex-portable" ./cmd/cortex-portable
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOWORK=off go build \
-              -trimpath -ldflags="-s -w -X main.selfVersion=$tag" \
+              -trimpath -ldflags="-s -w -X main.selfVersion=$tag \
+                -X github.com/aslom/cortex-portable/internal/release.Repo=${{ github.repository }}" \
               -o "dist/cortex-portable-updater" ./cmd/cortex-portable-updater
             # One tarball per platform, holding both binaries. The updater extracts
             # exactly the entry named cortex-portable and ignores the rest, so shipping
