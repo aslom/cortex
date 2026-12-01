@@ -29,6 +29,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -145,21 +146,64 @@ func AssetName(version string) string {
 }
 
 // Latest resolves the newest release.
+//
+// Both sources' failures are REPORTED, not guessed at. An earlier version swallowed them
+// and offered "that is usually a rate limit", which was wrong the first time it mattered:
+// the real cause was an HTTPS_PROXY left in the shell by `cortex-portable env`, pointing
+// at a proxy that was no longer running, so every request failed with connection
+// refused. The message named a rate limit and sent the reader in the wrong direction.
+// A diagnostic that guesses is worse than one that quotes.
 func Latest() (*Release, error) {
-	raw := tagFromRedirect()
+	raw, redirectErr := tagFromRedirect()
 	if raw == "" {
-		raw = tagFromAPI()
+		var apiErr error
+		raw, apiErr = tagFromAPI()
+		if apiErr != nil {
+			redirectErr = fmt.Errorf("%w; and %w", redirectErr, apiErr)
+		}
 	}
 	_, version := SplitRef(raw)
 	if !versionRE.MatchString(version) {
-		return nil, fmt.Errorf("could not work out the newest release of %s.\n\n"+
-			"  Neither %s/%s/releases/latest nor %s/repos/%s/releases/latest answered with a "+
-			"version tag. That is usually a rate limit (the API allows 60 requests an hour per "+
-			"IP, shared behind a NAT) or no releases yet.\n\n"+
-			"  Pass --ref vX.Y.Z-portable.N to name a release, or try again later",
-			Repo, GitHubBase, Repo, APIBase, Repo)
+		var b strings.Builder
+		fmt.Fprintf(&b, "could not work out the newest release of %s.\n\n", Repo)
+		if redirectErr != nil {
+			fmt.Fprintf(&b, "  what happened:\n    %v\n\n", redirectErr)
+		} else if raw != "" {
+			fmt.Fprintf(&b, "  %s answered with the tag %q, which is not a portable release: they\n"+
+				"  carry a counter, as vX.Y.Z-portable.N.\n\n", Repo, raw)
+		} else {
+			fmt.Fprintf(&b, "  Both sources answered, and neither named a release. %s may have none "+
+				"yet.\n\n", Repo)
+		}
+		// The two causes worth naming, because they are the two that actually happen and
+		// they need opposite responses.
+		if proxy := proxyInEnv(); proxy != "" {
+			fmt.Fprintf(&b, "  NOTE: %s is set in this shell. If that proxy is not running, every\n"+
+				"  request above failed before reaching GitHub -- `cortex-portable env` sets those\n"+
+				"  variables, and they outlive the server. Unset them and try again:\n"+
+				"      unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy\n\n", proxy)
+		}
+		fmt.Fprintf(&b, "  Otherwise: a rate limit (the API allows 60 requests an hour per IP, shared\n"+
+			"  behind a NAT), no network, or no releases yet. Pass --ref vX.Y.Z-portable.N to name\n"+
+			"  a release.")
+		return nil, errors.New(b.String())
 	}
 	return Pinned(version)
+}
+
+// proxyInEnv names a proxy variable that is set, or "".
+//
+// Checked because this is the failure that actually happened: `cortex-portable env`
+// exports HTTPS_PROXY for the agent's benefit, those variables outlive the server that
+// justified them, and every later HTTPS call in that shell then fails with connection
+// refused -- including this updater's.
+func proxyInEnv() string {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		if v := os.Getenv(k); v != "" {
+			return k + "=" + v
+		}
+	}
+	return ""
 }
 
 // Pinned builds a Release for a named tag, without resolving anything.
@@ -185,42 +229,52 @@ func Pinned(ref string) (*Release, error) {
 	return r, nil
 }
 
-// tagFromRedirect reads the tag off where /releases/latest redirects.
-func tagFromRedirect() string {
-	resp, err := resolveClient.Get(GitHubBase + "/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+// tagFromRedirect reads the tag off where /releases/latest redirects, and says why when
+// it cannot.
+func tagFromRedirect() (string, error) {
+	url := GitHubBase + "/" + Repo + "/releases/latest"
+	resp, err := resolveClient.Get(url) //nolint:noctx // bounded by resolveClient.Timeout
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("GET %s: %w", url, err)
 	}
 	defer drain(resp)
 	loc := resp.Header.Get("Location")
 	if loc == "" {
-		return ""
+		return "", fmt.Errorf("GET %s answered HTTP %d with no Location header", url, resp.StatusCode)
 	}
-	// .../releases/tag/v0.10.4 — and only this repository's tag page counts.
+	// .../releases/tag/<tag> — and only a tag page counts.
 	i := strings.LastIndex(loc, "/releases/tag/")
 	if i < 0 {
-		return ""
+		return "", fmt.Errorf("GET %s redirected to %s, which is not a tag page (a repository "+
+			"with no releases redirects to its releases index)", url, loc)
 	}
-	return loc[i+len("/releases/tag/"):]
+	return loc[i+len("/releases/tag/"):], nil
 }
 
 // tagFromAPI is the fallback, and the one with the rate limit.
-func tagFromAPI() string {
-	resp, err := resolveClient.Get(APIBase + "/repos/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+func tagFromAPI() (string, error) {
+	url := APIBase + "/repos/" + Repo + "/releases/latest"
+	resp, err := resolveClient.Get(url) //nolint:noctx // bounded by resolveClient.Timeout
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("GET %s: %w", url, err)
 	}
 	defer drain(resp)
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		// 403 with this header is the rate limit specifically, which is worth naming
+		// rather than leaving as a status code.
+		if remaining := resp.Header.Get("X-RateLimit-Remaining"); remaining == "0" {
+			return "", fmt.Errorf("GET %s answered HTTP %d: the API rate limit is exhausted for "+
+				"this IP (resets at %s)", url, resp.StatusCode, resp.Header.Get("X-RateLimit-Reset"))
+		}
+		return "", fmt.Errorf("GET %s answered HTTP %d", url, resp.StatusCode)
 	}
 	var body struct {
 		TagName string `json:"tag_name"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil {
-		return ""
+	if derr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); derr != nil {
+		return "", fmt.Errorf("GET %s returned a body that is not readable as a release: %w", url, derr)
 	}
-	return body.TagName
+	return body.TagName, nil
 }
 
 // lastModified returns the Last-Modified of url, or the zero time.
