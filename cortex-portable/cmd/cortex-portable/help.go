@@ -166,7 +166,7 @@ var cmdAbout = map[string]string{
 		"This writes OUTSIDE the directory `run` owns -- a binary, where you keep it --\n" +
 		"and that is the whole of the difference from the rest of this tool. Nothing\n" +
 		"else is touched: not your home directory, not the " + livenames.DirName + " directory.\n\n" +
-		"Updating was a second binary until v0.10.4-portable.5. One binary means one\n" +
+		"Updating was a second binary through v0.10.4-portable.5. One binary means one\n" +
 		"version to keep current, which is one fewer thing that can be stale -- and a\n" +
 		"stale updater is the failure that actually happened.",
 	"nono": "Write sample nono sandbox profiles -- one to run the server, one to run an agent\nagainst it -- into the current directory, and print how to start both. This is the\none command here that writes outside the directory `run` owns, so it prints every\npath first and refuses to overwrite: the files are samples meant to be edited.\n\nIt does not touch ~/.config/nono. Installing them is one printed `cp`, because\nwhere nono looks for profiles is nono's business, not ours.",

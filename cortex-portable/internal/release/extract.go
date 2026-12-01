@@ -15,8 +15,11 @@ import (
 // from it by name -- nothing else is unpacked (see extractBinary).
 //
 // It was two until updating became a subcommand: the tarball also carried a
-// cortex-portable-updater, which is the same program by another name now. Releases from
-// v0.10.4-portable.5 on hold one binary.
+// cortex-portable-updater, which is the same program by another name now. Releases up to
+// and including v0.10.4-portable.5 hold both; later ones hold this binary alone.
+//
+// That asymmetry is why Download still takes a name: a `--to` pointed at one of those
+// older releases is extracting from a two-binary tarball.
 const BinaryPortable = "cortex-portable"
 
 // extractBinary pulls the one file this updater cares about out of tgz and returns its

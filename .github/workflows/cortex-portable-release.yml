@@ -178,7 +178,7 @@ jobs:
             -X $vpkg.upstreamCommit=${{ steps.v.outputs.commit }} \
             -X $rpkg.Repo=${{ github.repository }}" \
             -o dist/cortex-portable ./cmd/cortex-portable
-          # ONE binary in the tarball. Updating was a second executable until
+          # ONE binary in the tarball. Updating was a second executable through
           # v0.10.4-portable.5 and is `cortex-portable update` now; see
           # cortex-portable/docs/design.md section 7.
           tar -C dist -czf "cortex-portable_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" \

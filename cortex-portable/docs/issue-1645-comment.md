@@ -119,7 +119,7 @@ it back in the same directory with the flags it was started with, which the desc
 records for that purpose. `--list` shows what has been published and `--to VERSION`
 installs any of it, including an older release.
 
-This was a second binary in the tarball for four releases. One binary means one version to
+This was a second binary in the tarball through `v0.10.4-portable.5`. One binary means one version to
 keep current, and that is not housekeeping: the second one shipped broken in
 `v0.10.4-portable.1` — it could not resolve a release at all — so fixing it required the
 broken binary to update itself.

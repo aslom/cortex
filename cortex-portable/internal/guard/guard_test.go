@@ -370,8 +370,7 @@ func TestThereIsExactlyOneCommandBinary(t *testing.T) {
 		t.Errorf("cmd/ holds %v, want exactly [cortex-portable].\n\n"+
 			"Updating used to be a second binary and is a subcommand now, because a second "+
 			"executable is a second version to keep current -- and the one that shipped in "+
-			"v0.10.4-portable.5's predecessor could not download anything, so fixing it needed "+
-			"the broken binary to fix itself. If a second binary is genuinely needed, say why "+
-			"here.", found)
+			"v0.10.4-portable.1 could not download anything, so fixing it needed the broken "+
+			"binary to fix itself. If a second binary is genuinely needed, say why here.", found)
 	}
 }

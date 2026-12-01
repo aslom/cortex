@@ -625,7 +625,8 @@ taken at different times are not a comparison.*
 ### q. Two binaries was one binary's worth of function and two versions' worth of risk
 
 Updating shipped as a second executable, `cortex-portable-updater`, in the same tarball,
-for four releases. The argument for it is in design.md §7.2 and it was not silly: a
+for five releases, `.1` through `.5`. The argument for it is in design.md §7.2 and it was
+not silly: a
 serving instance holds five pinned ports, so it must stop listening before a replacement
 can bind, and a process that has exited cannot report that the restart failed. Something
 outside has to hold that sequence.

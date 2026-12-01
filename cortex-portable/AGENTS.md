@@ -179,7 +179,7 @@ problem — it holds five pinned ports — and that is `update --restart`'s job,
 another shell, with the pid file.
 
 **`update` is the same code, reached deliberately.** It was a second binary,
-`cmd/cortex-portable-updater`, until v0.10.4-portable.5; the merge rationale is design.md
+`cmd/cortex-portable-updater`, through v0.10.4-portable.5; the merge rationale is design.md
 §7.2 and the short version is that a second executable meant a second version to keep
 current, which was stale exactly once and needed the broken binary to fix itself. Both
 paths share `internal/release` and `internal/updater`, so there is one implementation of
