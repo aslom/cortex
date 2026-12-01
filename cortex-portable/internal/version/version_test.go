@@ -14,24 +14,26 @@ func TestCompare_PortableSuffixSortsAboveThePlainVersion(t *testing.T) {
 		a, b string
 		want int
 	}{
-		// The case that semver gets backwards.
-		{"v0.10.4-portable.2", "v0.10.4", 1},
-		{"v0.10.4", "v0.10.4-portable.2", -1},
-		{"v0.10.4-portable.3", "v0.10.4-portable.2", 1},
-		{"v0.10.4", "v0.10.4", 0},
-		{"v0.10.4-portable.1", "v0.10.4", 0}, // an absent suffix means 1
+		{"v0.10.4-portable.1", "v0.10.4-portable.2", -1},
+		// Numerically, not lexically: the spec says digit-only identifiers compare as
+		// numbers, and "9" > "10" as strings.
+		{"v0.10.4-portable.9", "v0.10.4-portable.10", -1},
+		{"v0.10.4-portable.2", "v0.10.4-portable.2", 0},
 
 		// Upstream ordering dominates the counter.
-		{"v0.11.0", "v0.10.4-portable.9", 1},
-		{"v0.10.4", "v0.9.5-portable.9", 1},
-		{"v1.0.0", "v0.99.99", 1},
-		{"v0.10.4", "v0.10.10", -1}, // field-wise, not lexical
+		{"v0.11.0-portable.1", "v0.10.4-portable.9", 1},
+		{"v0.10.4-portable.1", "v0.9.5-portable.9", 1},
+		{"v1.0.0-portable.1", "v0.99.99-portable.1", 1},
+		{"v0.10.4-portable.1", "v0.10.10-portable.1", -1},
 
-		// A release candidate is older than the release it leads to, which is the one
-		// place this scheme and semver agree.
-		{"v0.10.4", "v0.10.4-rc.1", 1},
-		{"v0.10.4-rc.2", "v0.10.4-rc.1", 1},
-		{"v0.10.4-rc.1", "v0.10.3", 1},
+		// An upstream release candidate: its portable build is older than the portable
+		// build of the release it leads to. THIS is the case a single semver comparison
+		// gets wrong -- "rc" > "portable" lexically -- and the reason Compare splits the
+		// version into (upstream, counter).
+		{"v0.10.0-rc.1.portable.1", "v0.10.0-portable.1", -1},
+		{"v0.10.0-rc.1.portable.9", "v0.10.0-portable.1", -1},
+		{"v0.10.0-rc.1.portable.1", "v0.10.0-rc.2.portable.1", -1},
+		{"v0.10.0-rc.1.portable.1", "v0.9.9-portable.1", 1},
 	}
 	for _, c := range cases {
 		got, ok := Compare(c.a, c.b)
@@ -50,7 +52,11 @@ func TestCompare_PortableSuffixSortsAboveThePlainVersion(t *testing.T) {
 // failure gh's own checker avoids by normalising git-describe builds upward.
 func TestCompare_DeclinesWhatItCannotOrder(t *testing.T) {
 	for _, v := range []string{"dev", "main-d60597b04c83", "", "v0.10", "0.10.4.2",
-		"v0.10.4-portable.0", "v0.10.4-portable.x", "latest"} {
+		"v0.10.4-portable.0", "v0.10.4-portable.x", "latest",
+		// A bare upstream version is NOT a portable release: the counter is always
+		// present, and ordering one against a portable release is the ambiguity the
+		// scheme exists to remove.
+		"v0.10.4", "v0.10.0-rc.1"} {
 		if _, ok := Compare(v, "v0.10.4"); ok {
 			t.Errorf("Compare(%q, …) claimed to order an unorderable version", v)
 		}
@@ -62,11 +68,11 @@ func TestCompare_DeclinesWhatItCannotOrder(t *testing.T) {
 
 func TestParse(t *testing.T) {
 	for in, want := range map[string]Parsed{
-		"v0.10.4":            {Upstream: "v0.10.4", Counter: 1, OK: true},
-		"v0.10.4-portable.2": {Upstream: "v0.10.4", Counter: 2, OK: true},
-		"v0.10.4-rc.1":       {Upstream: "v0.10.4-rc.1", Counter: 1, OK: true},
-		"0.10.4":             {Upstream: "0.10.4", Counter: 1, OK: true},
-		"dev":                {},
+		"v0.10.4-portable.1":      {Upstream: "v0.10.4", Counter: 1, OK: true},
+		"v0.10.4-portable.2":      {Upstream: "v0.10.4", Counter: 2, OK: true},
+		"v0.10.0-rc.1.portable.3": {Upstream: "v0.10.0-rc.1", Counter: 3, OK: true},
+		"v0.10.4":                 {},
+		"dev":                     {},
 	} {
 		if got := Parse(in); got != want {
 			t.Errorf("Parse(%q) = %+v, want %+v", in, got, want)
@@ -119,5 +125,30 @@ func TestDisplay_CarriesBothNumbers(t *testing.T) {
 	if !strings.Contains(got, Portable()) || !strings.Contains(got, Upstream()) {
 		t.Errorf("Display() = %q, which does not contain Portable()=%q and Upstream()=%q",
 			got, Portable(), Upstream())
+	}
+}
+
+// TestFormat round-trips with Parse, and gets the separator right for an upstream
+// prerelease: appending to one needs ".", starting one needs "-", and the wrong choice
+// produces a string semver rejects.
+func TestFormat(t *testing.T) {
+	for _, c := range []struct {
+		upstream string
+		n        int
+		want     string
+	}{
+		{"v0.10.4", 1, "v0.10.4-portable.1"},
+		{"v0.10.4", 12, "v0.10.4-portable.12"},
+		{"v0.10.0-rc.1", 1, "v0.10.0-rc.1.portable.1"},
+	} {
+		got := Format(c.upstream, c.n)
+		if got != c.want {
+			t.Errorf("Format(%q, %d) = %q, want %q", c.upstream, c.n, got, c.want)
+			continue
+		}
+		p := Parse(got)
+		if !p.OK || p.Upstream != c.upstream || p.Counter != c.n {
+			t.Errorf("Parse(Format(%q, %d)) = %+v, which does not round-trip", c.upstream, c.n, p)
+		}
 	}
 }

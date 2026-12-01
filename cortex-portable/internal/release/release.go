@@ -60,12 +60,19 @@ func init() {
 	}
 }
 
-// tagRE is the shape check. Reaching the end of resolution without matching it means no
-// source answered usefully, which must fail rather than produce a URL.
-var tagRE = regexp.MustCompile(`^v[0-9][0-9A-Za-z.\-+]*$`)
+// versionRE is the shape check. Reaching the end of resolution without matching it
+// means no source answered usefully, which must fail rather than produce a URL.
+//
+// The counter is required, because the version scheme always carries one (see
+// internal/version): a tag without it is not a portable release of ours.
+var versionRE = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?[-.]portable\.\d+$`)
 
 // Release is what was resolved.
 type Release struct {
+	// Version is what the binary reports, what the tag is named, and what Compare
+	// orders: "v0.10.4-portable.1". Tag and Version are the same string — the scheme's
+	// mandatory counter is what keeps it from colliding with upstream cortex's own
+	// v0.10.4 tag, so no prefix is needed.
 	Tag         string
 	PublishedAt time.Time
 	// AssetURL and ChecksumsURL are where this platform's tarball and the release's
@@ -84,8 +91,8 @@ var client = &http.Client{
 
 // AssetName is the per-platform tarball name, in the same shape cortex's own releases
 // use: <name>_<version>_<os>_<arch>.tar.gz.
-func AssetName(tag string) string {
-	return fmt.Sprintf("cortex-portable_%s_%s_%s.tar.gz", tag, runtime.GOOS, runtime.GOARCH)
+func AssetName(version string) string {
+	return fmt.Sprintf("cortex-portable_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
 }
 
 // Latest resolves the newest release.
@@ -94,12 +101,12 @@ func Latest() (*Release, error) {
 	if tag == "" {
 		tag = tagFromAPI()
 	}
-	if !tagRE.MatchString(tag) {
+	if !versionRE.MatchString(tag) {
 		return nil, fmt.Errorf("could not work out the newest release of %s.\n\n"+
 			"  Neither %s/%s/releases/latest nor %s/repos/%s/releases/latest answered with a "+
 			"version tag. That is usually a rate limit (the API allows 60 requests an hour per "+
 			"IP, shared behind a NAT) or no releases yet.\n\n"+
-			"  Pass --ref vX.Y.Z to name a release, or try again later",
+			"  Pass --ref vX.Y.Z-portable.N to name a release, or try again later",
 			Repo, GitHubBase, Repo, APIBase, Repo)
 	}
 	return Pinned(tag)
@@ -107,8 +114,11 @@ func Latest() (*Release, error) {
 
 // Pinned builds a Release for a named tag, without resolving anything.
 func Pinned(tag string) (*Release, error) {
-	if !tagRE.MatchString(tag) {
-		return nil, fmt.Errorf("%q does not look like a release tag (expected vX.Y.Z…)", tag)
+	tag = strings.TrimSpace(tag)
+	if !versionRE.MatchString(tag) {
+		return nil, fmt.Errorf("%q does not look like a portable release. They are named after "+
+			"the upstream Cortex they carry, with a counter that is always present: "+
+			"vX.Y.Z-portable.N", tag)
 	}
 	base := fmt.Sprintf("%s/%s/releases/download/%s", GitHubBase, Repo, tag)
 	r := &Release{

@@ -2,33 +2,52 @@
 //
 // # The scheme
 //
-// A cortex-portable release is named after the UPSTREAM Cortex it carries, because that
-// is the number that decides what the thing actually does. This binary adds no semantic
-// behaviour of its own — it packages cortex's own code — so a version of its own
-// invention would be a second, misleading number.
+// A release is named after the UPSTREAM Cortex it carries, with a counter that always
+// appears:
 //
-//	v0.10.4               the first portable release built from upstream v0.10.4
-//	v0.10.4-portable.2    a later portable release of the SAME upstream version
-//	main-d60597b0         built from upstream main rather than a release tag
+//	v0.10.4-portable.1       the first portable release built from upstream v0.10.4
+//	v0.10.4-portable.2       a later portable release of the SAME upstream version
+//	v0.10.0-rc.1.portable.1  a portable release of an upstream release candidate
+//	main-d60597b04c83        built from upstream main rather than a release tag
 //
-// The suffix appears only when there is more than one portable release for one upstream
-// version — a fix in the portable wrapper, say, with no upstream change.
+// This binary adds no semantic behaviour of its own — it packages cortex's own code — so
+// a version of its own invention would be a second, misleading number. The counter
+// covers the case where the wrapper changes and upstream does not.
 //
-// # Why ordering needs a tuple compare, not semver
+// # Why the counter is ALWAYS there
 //
-// This is the trap in the scheme and the reason this package exists rather than a
-// string constant. Under semver precedence a PRERELEASE sorts BELOW its release, so
+// An earlier version of this scheme used a bare "v0.10.4" for the first release and
+// "v0.10.4-portable.2" for later ones. That is broken, and semver says exactly why:
 //
-//	v0.10.4-portable.2  <  v0.10.4
+//	"When major, minor, and patch are equal, a pre-release version has lower
+//	 precedence than a normal version: 1.0.0-alpha < 1.0.0."
 //
-// which is the opposite of the truth: portable.2 came second. An updater comparing with
-// a stock semver library — as gh's does, with hashicorp/go-version — would therefore
-// refuse to move from v0.10.4 to v0.10.4-portable.2 and silently leave people on the
-// older build.
+// So v0.10.4-portable.2 sorts BELOW v0.10.4 — the opposite of the truth — and every
+// standard tool gets it wrong: an updater using a semver library would refuse to move
+// from v0.10.4 to v0.10.4-portable.2 and silently leave people on the older build.
 //
-// So Compare parses a version into (upstream, portableCounter) and compares the pair,
-// with an absent suffix meaning counter 1. Never compare these strings with a plain
-// semver call.
+// With the counter always present there is never a bare upstream version to sort
+// against, the releases order correctly among themselves, and the spec's rule that
+// "identifiers consisting of only digits are compared numerically" makes
+// portable.9 < portable.10 rather than the lexical opposite.
+//
+// A second benefit fell out of it: v0.10.4-portable.1 does not collide with upstream
+// cortex's own v0.10.4 tag, so a fork can carry both and no tag has two meanings.
+//
+// # Why Compare is still a tuple, not one semver call
+//
+// One case does not survive a single semver comparison. For an upstream release
+// candidate the counter is appended to the existing prerelease — rc.1.portable.1 — and
+// semver then compares the first identifier of each: "rc" against "portable". Letters
+// compare lexically, 'r' > 'p', so
+//
+//	v0.10.0-rc.1.portable.1  >  v0.10.0-portable.1     (measured, and wrong)
+//
+// A portable build of a release candidate would outrank the portable build of the final
+// release, and somebody on the RC would never be offered the real thing. So Compare
+// splits the version into (upstream, counter), orders the upstream part with
+// golang.org/x/mod/semver — canonical, including the numeric-identifier rule — and
+// compares the counter only when the upstream parts are equal.
 package version
 
 import (
@@ -38,6 +57,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+
+	"golang.org/x/mod/semver"
 )
 
 // Stamped by the release build with -ldflags "-X":
@@ -63,7 +84,15 @@ const corePath = "github.com/rossoctl/cortex/core"
 var pseudoRE = regexp.MustCompile(`^v0\.0\.0-(\d{14})-([0-9a-f]{12})$`)
 
 // portableRE splits a portable version into its upstream base and its counter.
-var portableRE = regexp.MustCompile(`^(v?\d+\.\d+\.\d+(?:-rc\.\d+)?)(?:-portable\.(\d+))?$`)
+//
+// The counter is REQUIRED (see the package doc): a version without one is not a
+// portable release and Compare declines to order it rather than guessing.
+//
+// Two spellings, because an upstream prerelease already occupies the prerelease field:
+//
+//	v0.10.4-portable.2        upstream v0.10.4, counter 2
+//	v0.10.0-rc.1.portable.1   upstream v0.10.0-rc.1, counter 1
+var portableRE = regexp.MustCompile(`^(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+?)?)[-.]portable\.(\d+)$`)
 
 // Portable is this build's version, for display.
 func Portable() string {
@@ -174,15 +203,27 @@ func Parse(v string) Parsed {
 	if m == nil {
 		return Parsed{}
 	}
-	p := Parsed{Upstream: m[1], Counter: 1, OK: true}
-	if m[2] != "" {
-		n, err := strconv.Atoi(m[2])
-		if err != nil || n < 1 {
-			return Parsed{}
-		}
-		p.Counter = n
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n < 1 {
+		return Parsed{}
 	}
-	return p
+	if !semver.IsValid(m[1]) {
+		return Parsed{}
+	}
+	return Parsed{Upstream: m[1], Counter: n, OK: true}
+}
+
+// Format builds a portable version from an upstream version and a counter.
+//
+// The separator differs by whether upstream already has a prerelease: appending to one
+// uses "." so the result stays a single valid prerelease list, and starting one uses
+// "-". Getting this wrong produces a string semver rejects outright.
+func Format(upstreamVersion string, counter int) string {
+	sep := "-"
+	if semver.Prerelease(upstreamVersion) != "" {
+		sep = "."
+	}
+	return fmt.Sprintf("%s%sportable.%d", upstreamVersion, sep, counter)
 }
 
 // Compare orders two portable versions: -1 if a is older, 0 if equal, +1 if a is newer.
@@ -209,49 +250,12 @@ func Compare(a, b string) (int, bool) {
 	return 0, true
 }
 
-// compareUpstream orders two upstream versions, treating an -rc.N as older than the
-// release it leads to — which is semver's rule, and the one case where this scheme and
-// semver agree.
-func compareUpstream(a, b string) int {
-	an, arc := splitRC(a)
-	bn, brc := splitRC(b)
-	for i := 0; i < 3; i++ {
-		if an[i] != bn[i] {
-			if an[i] < bn[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	switch {
-	// 0 means "not a release candidate", which sorts ABOVE any rc of the same version.
-	case arc == brc:
-		return 0
-	case arc == 0:
-		return 1
-	case brc == 0:
-		return -1
-	case arc < brc:
-		return -1
-	}
-	return 1
-}
-
-// splitRC turns "v0.10.4-rc.2" into ([0 10 4], 2), and "v0.10.4" into ([0 10 4], 0).
-func splitRC(v string) (parts [3]int, rc int) {
-	v = strings.TrimPrefix(v, "v")
-	if base, suffix, found := strings.Cut(v, "-rc."); found {
-		v = base
-		rc, _ = strconv.Atoi(suffix)
-	}
-	for i, f := range strings.SplitN(v, ".", 3) {
-		if i > 2 {
-			break
-		}
-		parts[i], _ = strconv.Atoi(f)
-	}
-	return parts, rc
-}
+// compareUpstream orders two upstream versions with the canonical implementation.
+//
+// golang.org/x/mod/semver rather than a hand-rolled compare: it implements the spec's
+// precedence rules including the two that are easy to get wrong — numeric identifiers
+// compared numerically (so rc.9 < rc.10), and a prerelease ranking below its release.
+func compareUpstream(a, b string) int { return semver.Compare(a, b) }
 
 // Platform is the os/arch pair, for the release asset name and for diagnostics.
 func Platform() string { return runtime.GOOS + "/" + runtime.GOARCH }

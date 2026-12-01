@@ -16,15 +16,17 @@ name: cortex-portable release
 on:
   push:
     tags:
-      # The portable version IS the upstream version it was built from, with a
-      # -portable.N suffix only when there is more than one portable release of one
-      # upstream version. See internal/version for the scheme, and for why ordering
-      # needs a tuple compare rather than a semver one.
-      - 'portable-v*'
+      # The portable version is the upstream version plus a counter that is ALWAYS
+      # present: v0.10.4-portable.1, and v0.10.0-rc.1.portable.1 for an upstream
+      # prerelease. The counter is what keeps releases orderable -- a bare v0.10.4
+      # would sort ABOVE v0.10.4-portable.2 under semver -- and what keeps the tag from
+      # colliding with upstream cortex's own v0.10.4. See internal/version.
+      - 'v*-portable.*'
+      - 'v*.portable.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag, e.g. v0.10.4 or v0.10.4-portable.2'
+        description: 'Release tag, e.g. v0.10.4-portable.1'
         required: true
 
 permissions:
@@ -55,8 +57,14 @@ jobs:
           if [ -n "${{ github.event.inputs.tag }}" ]; then
             tag="${{ github.event.inputs.tag }}"
           else
-            tag="${GITHUB_REF_NAME#portable-}"
+            tag="$GITHUB_REF_NAME"
           fi
+          # The counter is mandatory. A tag without one is worth stopping for rather
+          # than publishing a release the updater cannot order.
+          case "$tag" in
+            *-portable.*|*.portable.*) ;;
+            *) echo "::error::tag $tag carries no portable.N counter (see internal/version)"; exit 1 ;;
+          esac
           # The upstream Cortex this links, read from the module graph rather than
           # typed: it cannot disagree with what is actually built.
           core=$(GOWORK=off go list -m -f '{{.Version}}' github.com/rossoctl/cortex/core)
@@ -159,8 +167,9 @@ jobs:
           corrupted; it does not prove provenance — see docs/design.md §7.5.
           EOF
           )
-          # The tag the release is created under is the PORTABLE tag, which is what the
-          # updater resolves: it reads the tag off where /releases/latest redirects.
+          # Created under the tag that triggered this run, which already exists -- so no
+          # second tag is made and nothing can collide with upstream cortex's own
+          # vX.Y.Z tags. The updater reads this tag off where /releases/latest redirects.
           gh release create "$tag" dist/*.tar.gz dist/checksums.txt \
             --repo "${{ github.repository }}" \
             --title "cortex-portable $tag" \

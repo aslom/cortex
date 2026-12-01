@@ -173,10 +173,10 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	work := t.TempDir()
 	target := filepath.Join(work, "cortex-portable")
 	// The "installed" binary: the same shape the releases have.
-	installFake(t, target, "v0.10.4")
+	installFake(t, target, "v0.10.4-portable.1")
 
 	// --- release one -------------------------------------------------------------
-	f.publish(t, "v0.10.5", false)
+	f.publish(t, "v0.10.5-portable.1", false)
 
 	// --check must report an update and exit 10, so a script can branch on the code.
 	out, err := updaterCmd(t, upd, work, "--check").CombinedOutput()
@@ -184,13 +184,13 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	if code != 10 {
 		t.Fatalf("--check exited %d, want 10 (an update is available)\n%s", code, out)
 	}
-	for _, want := range []string{"installed  v0.10.4", "available  v0.10.5", "an update is available"} {
+	for _, want := range []string{"installed  v0.10.4-portable.1", "available  v0.10.5-portable.1", "an update is available"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("--check output has no %q:\n%s", want, out)
 		}
 	}
 	// --check changed nothing.
-	if got := versionOf(t, target); got != "v0.10.4" {
+	if got := versionOf(t, target); got != "v0.10.4-portable.1" {
 		t.Errorf("--check replaced the binary: it now reports %q", got)
 	}
 
@@ -201,7 +201,7 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update failed: %v\n%s", err, out)
 	}
-	if got := versionOf(t, target); got != "v0.10.5" {
+	if got := versionOf(t, target); got != "v0.10.5-portable.1" {
 		t.Fatalf("after the update the binary reports %q, want v0.10.5\n%s", got, out)
 	}
 	for _, want := range []string{"verified.", "installed", "now at v0.10.5"} {
@@ -226,25 +226,24 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	// --- release two, which is the point of the test -----------------------------
 	f.publish(t, "v0.10.5-portable.2", false)
 
-	// This is the ordering trap: under semver precedence a prerelease sorts BELOW its
-	// release, so a stock library would call v0.10.5-portable.2 OLDER than v0.10.5 and
-	// refuse the update. version.Compare orders the pair instead.
+	// The counter increments, which is why it is mandatory: with a bare v0.10.5 as the
+	// first release, semver would sort v0.10.5-portable.2 BELOW it and a stock library
+	// would refuse this update outright.
 	out, err = updaterCmd(t, upd, work, "--yes").CombinedOutput()
 	if err != nil {
 		t.Fatalf("the second release did not install: %v\n%s", err, out)
 	}
 	if got := versionOf(t, target); got != "v0.10.5-portable.2" {
 		t.Fatalf("after the second update the binary reports %q, want v0.10.5-portable.2.\n"+
-			"A -portable.N release must sort ABOVE the plain version; a semver compare gets "+
-			"this backwards.\n%s", got, out)
+			"The counter must order upward; see internal/version.\n%s", got, out)
 	}
 
 	// --- and backwards, which only --ref allows ----------------------------------
-	out, err = updaterCmd(t, upd, work, "--yes", "--ref", "v0.10.5").CombinedOutput()
+	out, err = updaterCmd(t, upd, work, "--yes", "--ref", "v0.10.5-portable.1").CombinedOutput()
 	if err != nil {
 		t.Fatalf("--ref to an older release failed: %v\n%s", err, out)
 	}
-	if got := versionOf(t, target); got != "v0.10.5" {
+	if got := versionOf(t, target); got != "v0.10.5-portable.1" {
 		t.Errorf("--ref v0.10.5 left the binary at %q", got)
 	}
 }
@@ -256,11 +255,11 @@ func TestUpdater_RefusesACorruptDownload(t *testing.T) {
 	upd := build(t, "../../cmd/cortex-portable-updater", "cortex-portable-updater", binDir)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
-	f.publish(t, "v0.10.9", true) // checksums.txt lists the wrong hash
+	f.publish(t, "v0.10.9-portable.1", true) // checksums.txt lists the wrong hash
 
 	work := t.TempDir()
 	target := filepath.Join(work, "cortex-portable")
-	installFake(t, target, "v0.10.4")
+	installFake(t, target, "v0.10.4-portable.1")
 
 	out, err := updaterCmd(t, upd, work, "--yes").CombinedOutput()
 	if err == nil {
@@ -270,7 +269,7 @@ func TestUpdater_RefusesACorruptDownload(t *testing.T) {
 		t.Errorf("the refusal does not name the problem:\n%s", out)
 	}
 	// Untouched: the refusal happens before anything is replaced.
-	if got := versionOf(t, target); got != "v0.10.4" {
+	if got := versionOf(t, target); got != "v0.10.4-portable.1" {
 		t.Errorf("the binary was replaced despite the checksum failure: %q", got)
 	}
 	if _, serr := os.Stat(target + ".old"); serr == nil {
@@ -286,10 +285,10 @@ func TestUpdater_UsesTheRedirectNotTheAPI(t *testing.T) {
 	upd := build(t, "../../cmd/cortex-portable-updater", "cortex-portable-updater", binDir)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
-	f.publish(t, "v0.10.6", false)
+	f.publish(t, "v0.10.6-portable.1", false)
 
 	work := t.TempDir()
-	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.4")
+	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.4-portable.1")
 	if out, err := updaterCmd(t, upd, work, "--check").CombinedOutput(); exitCode(err) != 10 {
 		t.Fatalf("--check exited %d:\n%s", exitCode(err), out)
 	}
