@@ -1,90 +1,85 @@
 # Build and publish a cortex-portable release.
 #
-# Artifacts are shaped exactly like cortex's own, because the updater reads them the same
-# way: one tarball per platform named <name>_<tag>_<os>_<arch>.tar.gz, plus a
-# checksums.txt in GNU coreutils format. internal/release depends on both.
+# THERE IS ONLY ONE COPY OF THIS FILE, and it is here. An earlier arrangement kept the
+# source under cortex-portable/.github/ and a copy here; the two drifted within the hour
+# — the copy GitHub reads still filtered on an old tag pattern, so a tag push ran
+# upstream's workflows and not this one, and nothing was published. GitHub only reads
+# .github/workflows at the repository root, so that is where it lives. cortex-portable's
+# README points here.
 #
-# NOTE ON LOCATION. This workflow lives under cortex-portable/ inside a fork of
-# rossoctl/cortex, and GitHub only runs workflows found in .github/workflows at the
-# REPOSITORY ROOT. So it does nothing where it sits: it is here because this project adds
-# no file outside its own directory, and it is ready to be copied or symlinked to
-# .github/workflows/cortex-portable-release.yml by whoever owns the repository. The
-# alternative — writing into the repository's .github/ — is the one thing this project
-# does not do.
+# Adding a file here does not modify any existing upstream file, which is the rule this
+# project keeps: `git diff --diff-filter=MD upstream/main` stays empty.
 name: cortex-portable release
 
 on:
   push:
     tags:
-      # The portable version IS the upstream version it was built from, with a
-      # -portable.N suffix only when there is more than one portable release of one
-      # upstream version. See internal/version for the scheme, and for why ordering
-      # needs a tuple compare rather than a semver one.
+      # NOT 'v*'. Upstream cortex's build.yaml and release-binaries.yaml both trigger on
+      # 'v*', so a tag like v0.10.4-portable.1 sets off the entire cortex release
+      # machinery — multi-arch container images and a full binary release — for a change
+      # to one subdirectory. Measured: two such workflows still running after six
+      # minutes. The prefix keeps those asleep.
+      #
+      # The VERSION inside the tag keeps its own -portable.N counter, which is what makes
+      # releases orderable (see cortex-portable/internal/version). So the tag is
+      # redundant-looking on purpose: portable-v0.10.4-portable.1.
       - 'portable-v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag, e.g. v0.10.4 or v0.10.4-portable.2'
+        description: 'Tag to build, e.g. portable-v0.10.4-portable.1'
         required: true
 
 permissions:
-  contents: write          # to create the release and upload assets
+  contents: read
 
+# A re-pushed tag supersedes its predecessor rather than racing it.
+concurrency:
+  group: cortex-portable-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # One place for the build tags, read from the file the Makefile also reads.
+  WORKDIR: cortex-portable
 
 jobs:
-  build:
+  # Tests and builds run as separate jobs so they overlap instead of queueing: the test
+  # job is dominated by the end-to-end suite, which must run -p 1, and the four builds
+  # are independent of it. Publishing waits for both.
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: cortex-portable
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Deep enough to diff against upstream main in the next step; a full clone of
+          # this repository is minutes of transfer for no benefit.
+          fetch-depth: 50
 
       - uses: actions/setup-go@v5
         with:
-          # Matched to core's own go directive. A newer toolchain is fine; an older one
-          # cannot build it.
           go-version-file: cortex-portable/go.mod
-          cache: false
+          # Caching is ON (it is setup-go's default, and an earlier version of this file
+          # wrongly turned it off). It caches the module cache AND the build cache, which
+          # is what dominates here: core pulls opa, bifrost, otel, sqlite and more.
+          # cache-dependency-path is required because go.sum is not at the repository
+          # root, which is the one case setup-go cannot guess.
+          cache-dependency-path: cortex-portable/go.sum
 
-      - name: Work out the version
-        id: v
+      - name: It modifies no existing upstream file
         run: |
           set -euo pipefail
-          # From the tag (portable-v0.10.4 -> v0.10.4) or from the manual input.
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            tag="${{ github.event.inputs.tag }}"
-          else
-            tag="${GITHUB_REF_NAME#portable-}"
-          fi
-          # The upstream Cortex this links, read from the module graph rather than
-          # typed: it cannot disagree with what is actually built.
-          core=$(GOWORK=off go list -m -f '{{.Version}}' github.com/rossoctl/cortex/core)
-          commit="${core##*-}"
-          # A pseudo-version means this is built from upstream main rather than a release
-          # tag, which the version package renders as main-<sha>.
-          case "$core" in
-            v0.0.0-*) upstream="main" ;;
-            *)        upstream="$core" ;;
-          esac
-          echo "tag=$tag"           >> "$GITHUB_OUTPUT"
-          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
-          echo "commit=$commit"     >> "$GITHUB_OUTPUT"
-          echo "core=$core"         >> "$GITHUB_OUTPUT"
-          echo "Building $tag from upstream $upstream ($commit)"
-
-      - name: Verify it adds no semantic change to upstream
-        run: |
-          set -euo pipefail
-          # This project's first rule: it modifies no existing file of the cortex
-          # repository. A release that broke that would be shipping a fork while
-          # claiming not to, so the build refuses rather than the reviewer catching it.
+          # This project's first rule. A release that broke it would be shipping a fork
+          # while claiming not to, so the build refuses rather than a reviewer catching it.
           cd ..
-          git fetch --no-tags --depth=1 https://github.com/rossoctl/cortex.git main
-          changed=$(git diff --name-only --diff-filter=MD FETCH_HEAD -- . ':!cortex-portable' | wc -l | tr -d ' ')
-          if [ "$changed" != "0" ]; then
-            echo "::error::this tree modifies or deletes $changed file(s) of upstream cortex:"
-            git diff --name-only --diff-filter=MD FETCH_HEAD -- . ':!cortex-portable'
+          git fetch --no-tags --depth=50 https://github.com/rossoctl/cortex.git main
+          changed=$(git diff --name-only --diff-filter=MD FETCH_HEAD -- . ':!cortex-portable' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::this tree modifies or deletes files of upstream cortex:"
+            printf '%s\n' "$changed"
             exit 1
           fi
           echo "no existing upstream file is modified or deleted"
@@ -95,73 +90,136 @@ jobs:
           test -z "$(gofmt -l ./cmd ./internal ./test)" || { gofmt -l ./cmd ./internal ./test; exit 1; }
           GOWORK=off go vet -tags "$(cat .build-tags)" ./...
           GOWORK=off go mod tidy -diff
-          # -p 1 because the end-to-end tests bind a fixed port block and cannot run
-          # alongside each other.
+          # -p 1: the end-to-end tests bind a fixed port block and cannot run alongside
+          # each other.
           GOWORK=off go test -tags "$(cat .build-tags)" -p 1 -count=1 ./...
 
-      - name: Build every platform
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cortex-portable
+    strategy:
+      # Four parallel jobs rather than a loop on one runner. A cross-compile does not
+      # share a build cache across GOOS/GOARCH, so a loop compiles the whole dependency
+      # tree four times in series; as a matrix the four overlap, and they all restore the
+      # same module cache. Free accounts allow well over four concurrent jobs, and public
+      # repositories are not billed for minutes, so wall clock is the only thing to
+      # optimise.
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: darwin, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: linux,  goarch: amd64 }
+          - { goos: linux,  goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cortex-portable/go.mod
+          cache-dependency-path: cortex-portable/go.sum
+
+      - name: Work out the version
+        id: v
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          # The git tag carries a prefix so it does not match upstream's 'v*' triggers;
+          # the VERSION is the rest, and is what the binary reports.
+          version="${tag#portable-}"
+          case "$version" in
+            *-portable.*|*.portable.*) ;;
+            *) echo "::error::$tag has no portable.N counter (see internal/version)"; exit 1 ;;
+          esac
+          # The upstream Cortex this links, read from the module graph rather than typed:
+          # it cannot disagree with what is actually built.
+          core=$(GOWORK=off go list -m -f '{{.Version}}' github.com/rossoctl/cortex/core)
+          commit="${core##*-}"
+          case "$core" in v0.0.0-*) upstream="main" ;; *) upstream="$core" ;; esac
+          { echo "version=$version"; echo "upstream=$upstream"; echo "commit=$commit"; } >> "$GITHUB_OUTPUT"
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: off
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          tag='${{ steps.v.outputs.tag }}'
+          version='${{ steps.v.outputs.version }}'
           vpkg=github.com/aslom/cortex-portable/internal/version
-          ldflags="-s -w \
-            -X main.version=$tag \
-            -X $vpkg.portable=$tag \
+          rpkg=github.com/aslom/cortex-portable/internal/release
+          # CGO off: the only cgo dependency in core is the cpex plugin, behind a tag this
+          # binary never sets, and that is what makes one static binary per platform.
+          go build -tags "$(cat .build-tags)" -trimpath -ldflags="-s -w \
+            -X main.version=$version \
+            -X $vpkg.portable=$version \
             -X $vpkg.upstream=${{ steps.v.outputs.upstream }} \
-            -X $vpkg.upstreamCommit=${{ steps.v.outputs.commit }}"
-          for p in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
-            os=${p%/*}; arch=${p#*/}
-            echo "--- $os/$arch"
-            # CGO off throughout: the only cgo dependency in cortex's core is the cpex
-            # plugin, behind a tag this binary never sets, and that is what makes one
-            # static binary per platform possible.
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOWORK=off go build \
-              -tags "$(cat .build-tags)" -trimpath -ldflags="$ldflags" \
-              -o "dist/cortex-portable" ./cmd/cortex-portable
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOWORK=off go build \
-              -trimpath -ldflags="-s -w -X main.selfVersion=$tag" \
-              -o "dist/cortex-portable-updater" ./cmd/cortex-portable-updater
-            # One tarball per platform, holding both binaries. The updater extracts
-            # exactly the entry named cortex-portable and ignores the rest, so shipping
-            # the updater alongside costs it nothing.
-            tar -C dist -czf "dist/cortex-portable_${tag}_${os}_${arch}.tar.gz" \
-              cortex-portable cortex-portable-updater
-            rm -f dist/cortex-portable dist/cortex-portable-updater
-          done
-          # GNU coreutils format, two spaces, names relative to the file: this is what
-          # internal/release parses and what `shasum -c` reads.
-          cd dist && sha256sum *.tar.gz > checksums.txt
-          cat checksums.txt
+            -X $vpkg.upstreamCommit=${{ steps.v.outputs.commit }}" \
+            -o dist/cortex-portable ./cmd/cortex-portable
+          # The updater is told where it was published, so a build from any fork looks for
+          # updates in the right place rather than trusting a default.
+          go build -trimpath -ldflags="-s -w \
+            -X main.selfVersion=$version \
+            -X $rpkg.Repo=${{ github.repository }}" \
+            -o dist/cortex-portable-updater ./cmd/cortex-portable-updater
+          tar -C dist -czf "cortex-portable_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" \
+            cortex-portable cortex-portable-updater
 
-      - name: Publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: cortex-portable/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write        # only this job creates the release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums and release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag='${{ steps.v.outputs.tag }}'
-          notes=$(cat <<EOF
-          cortex-portable **$tag**, built from upstream Cortex **${{ steps.v.outputs.upstream }}** (\`${{ steps.v.outputs.commit }}\`).
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#portable-}"
+          cd dist
+          # GNU coreutils format, two spaces: what internal/release parses and what
+          # `shasum -c` reads.
+          sha256sum *.tar.gz > checksums.txt
+          cat checksums.txt
+          # Created under the tag that triggered the run, which already exists -- so no
+          # second tag is made and nothing collides with upstream's own vX.Y.Z tags.
+          gh release create "$tag" ./*.tar.gz checksums.txt \
+            --title "cortex-portable $version" \
+            --notes "cortex-portable **$version**, built from upstream Cortex at the pinned \`core\` commit.
 
-          This release adds no semantic change to upstream Cortex: it packages
-          \`github.com/rossoctl/cortex/core\` at \`${{ steps.v.outputs.core }}\` and the CI run
-          for this build verified that no existing file of the cortex repository is
-          modified or deleted.
+          This adds no semantic change to upstream Cortex: it packages
+          \`github.com/rossoctl/cortex/core\` and the run for this build verified that no
+          existing file of the cortex repository is modified or deleted.
 
           Each tarball holds \`cortex-portable\` and \`cortex-portable-updater\`.
 
           \`\`\`sh
-          tar xzf cortex-portable_${tag}_darwin_arm64.tar.gz
+          tar xzf cortex-portable_${version}_darwin_arm64.tar.gz
           ./cortex-portable run
           \`\`\`
 
           Verify with \`shasum -c checksums.txt\`. That proves the download was not
-          corrupted; it does not prove provenance — see docs/design.md §7.5.
-          EOF
-          )
-          # The tag the release is created under is the PORTABLE tag, which is what the
-          # updater resolves: it reads the tag off where /releases/latest redirects.
-          gh release create "$tag" dist/*.tar.gz dist/checksums.txt \
-            --repo "${{ github.repository }}" \
-            --title "cortex-portable $tag" \
-            --notes "$notes"
+          corrupted; it does not prove provenance — see
+          cortex-portable/docs/design.md §7.5."

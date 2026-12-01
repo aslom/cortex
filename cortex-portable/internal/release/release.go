@@ -73,19 +73,42 @@ func init() {
 	}
 }
 
-// versionRE is the shape check. Reaching the end of resolution without matching it
-// means no source answered usefully, which must fail rather than produce a URL.
+// TagPrefix prefixes every portable git tag.
+//
+// This was removed once and is back for a different and better reason. The first reason
+// was a version collision with upstream's own v0.10.4 tag, which the mandatory counter
+// solved on its own. The reason it returned is WORKFLOW collision: upstream cortex's
+// build.yaml and release-binaries.yaml both trigger on `tags: ['v*']`, so pushing
+// v0.10.4-portable.1 set off the entire cortex release machinery — multi-arch container
+// images and a full binary release — for a change to one subdirectory. Measured: two
+// such runs still going after six minutes, and the portable release never built at all.
+//
+// So the git tag is "portable-v0.10.4-portable.1" and the version is
+// "v0.10.4-portable.1". It looks redundant and it is: the prefix answers GitHub's tag
+// filters, and the suffix is what makes releases orderable.
+const TagPrefix = "portable-"
+
+// versionRE is the shape check, applied to the version after the prefix is stripped.
+// Reaching the end of resolution without matching it means no source answered usefully,
+// which must fail rather than produce a URL.
 //
 // The counter is required, because the version scheme always carries one (see
 // internal/version): a tag without it is not a portable release of ours.
 var versionRE = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?[-.]portable\.\d+$`)
 
+// SplitRef turns either spelling into both, so --ref accepts the version a person reads
+// off a binary as readily as the tag they see on GitHub.
+func SplitRef(ref string) (tag, version string) {
+	v := strings.TrimPrefix(strings.TrimSpace(ref), TagPrefix)
+	return TagPrefix + v, v
+}
+
 // Release is what was resolved.
 type Release struct {
-	// Version is what the binary reports, what the tag is named, and what Compare
-	// orders: "v0.10.4-portable.1". Tag and Version are the same string — the scheme's
-	// mandatory counter is what keeps it from colliding with upstream cortex's own
-	// v0.10.4 tag, so no prefix is needed.
+	// Version is what the binary reports and what Compare orders: "v0.10.4-portable.1".
+	Version string
+	// Tag is the git tag the release lives under: "portable-v0.10.4-portable.1". See
+	// TagPrefix for why they differ.
 	Tag         string
 	PublishedAt time.Time
 	// AssetURL and ChecksumsURL are where this platform's tarball and the release's
@@ -110,11 +133,12 @@ func AssetName(version string) string {
 
 // Latest resolves the newest release.
 func Latest() (*Release, error) {
-	tag := tagFromRedirect()
-	if tag == "" {
-		tag = tagFromAPI()
+	raw := tagFromRedirect()
+	if raw == "" {
+		raw = tagFromAPI()
 	}
-	if !versionRE.MatchString(tag) {
+	_, version := SplitRef(raw)
+	if !versionRE.MatchString(version) {
 		return nil, fmt.Errorf("could not work out the newest release of %s.\n\n"+
 			"  Neither %s/%s/releases/latest nor %s/repos/%s/releases/latest answered with a "+
 			"version tag. That is usually a rate limit (the API allows 60 requests an hour per "+
@@ -122,22 +146,23 @@ func Latest() (*Release, error) {
 			"  Pass --ref vX.Y.Z-portable.N to name a release, or try again later",
 			Repo, GitHubBase, Repo, APIBase, Repo)
 	}
-	return Pinned(tag)
+	return Pinned(version)
 }
 
 // Pinned builds a Release for a named tag, without resolving anything.
-func Pinned(tag string) (*Release, error) {
-	tag = strings.TrimSpace(tag)
-	if !versionRE.MatchString(tag) {
+func Pinned(ref string) (*Release, error) {
+	tag, version := SplitRef(ref)
+	if !versionRE.MatchString(version) {
 		return nil, fmt.Errorf("%q does not look like a portable release. They are named after "+
 			"the upstream Cortex they carry, with a counter that is always present: "+
-			"vX.Y.Z-portable.N", tag)
+			"vX.Y.Z-portable.N (the git tag adds a %q prefix)", ref, TagPrefix)
 	}
 	base := fmt.Sprintf("%s/%s/releases/download/%s", GitHubBase, Repo, tag)
 	r := &Release{
+		Version:      version,
 		Tag:          tag,
-		AssetName:    AssetName(tag),
-		AssetURL:     base + "/" + AssetName(tag),
+		AssetName:    AssetName(version),
+		AssetURL:     base + "/" + AssetName(version),
 		ChecksumsURL: base + "/checksums.txt",
 	}
 	// The publication time comes from checksums.txt's own Last-Modified, which is what

@@ -212,14 +212,14 @@ func update(o opts) int {
 
 	fmt.Printf("target     %s\n", t.Path)
 	fmt.Printf("installed  %s\n", orDash(installed))
-	fmt.Printf("available  %s\n", rel.Tag)
+	fmt.Printf("available  %s   (tag %s)\n", rel.Version, rel.Tag)
 	if t.PID != 0 {
 		fmt.Printf("running    pid %d in %s\n", t.PID, t.Dir)
 	}
 
 	// Ordering is the version package's, not a semver library's: a -portable.N suffix
 	// sorts ABOVE the plain version here, and a stock semver compare gets that backwards.
-	cmp, ok := version.Compare(installed, rel.Tag)
+	cmp, ok := version.Compare(installed, rel.Version)
 	switch {
 	case o.ref != "":
 		// An explicit --ref is the one way to move backwards, so no comparison gates it.
@@ -235,7 +235,7 @@ func update(o opts) int {
 		return 0
 	}
 	if o.check {
-		fmt.Printf("\nan update is available: %s -> %s\n", orDash(installed), rel.Tag)
+		fmt.Printf("\nan update is available: %s -> %s\n", orDash(installed), rel.Version)
 		return exitUpdateAvailable
 	}
 
@@ -248,12 +248,12 @@ func update(o opts) int {
 			// an instant install of a release minutes old.
 			fmt.Printf("\nrefusing: %s does not say when it was published, so the %s wait cannot be "+
 				"applied. Pass --min-age 0 to install anyway, or --ref %s\n",
-				rel.Tag, o.minAge, rel.Tag)
+				rel.Tag, o.minAge, rel.Version)
 			return 1
 		case time.Since(rel.PublishedAt) < o.minAge:
 			fmt.Printf("\n%s was published %s ago, and this waits %s before installing a release "+
 				"nobody has had time to withdraw.\n\n  Pass --min-age 0 to install it now, or "+
-				"--ref %s.\n", rel.Tag, time.Since(rel.PublishedAt).Round(time.Minute), o.minAge, rel.Tag)
+				"--ref %s.\n", rel.Version, time.Since(rel.PublishedAt).Round(time.Minute), o.minAge, rel.Version)
 			return 1
 		}
 	}
@@ -341,7 +341,7 @@ func update(o opts) int {
 	} else if backup != "" {
 		fmt.Printf("kept %s\n", backup)
 	}
-	fmt.Printf("\nnow at %s\n", rel.Tag)
+	fmt.Printf("\nnow at %s\n", rel.Version)
 	return 0
 }
 

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/aslom/cortex-portable/internal/release"
 )
 
 // fakeReleases serves what GitHub serves, so the updater's whole path — resolve,
@@ -54,7 +56,7 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Location", f.srv.URL+"/"+repo+"/releases/tag/"+f.latest)
+		w.Header().Set("Location", f.srv.URL+"/"+repo+"/releases/tag/"+release.TagPrefix+f.latest)
 		w.WriteHeader(http.StatusFound)
 	})
 	mux.HandleFunc("/repos/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
@@ -64,11 +66,13 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 			return
 		}
 		w.Header().Set("content-type", "application/json")
-		fmt.Fprintf(w, `{"tag_name":%q}`, f.latest)
+		fmt.Fprintf(w, `{"tag_name":%q}`, release.TagPrefix+f.latest)
 	})
 	mux.HandleFunc("/"+repo+"/releases/download/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/"+repo+"/releases/download/")
 		tag, name, _ := strings.Cut(rest, "/")
+		// The server is keyed by VERSION; the URL carries the prefixed tag.
+		tag = strings.TrimPrefix(tag, release.TagPrefix)
 		switch {
 		case name == "checksums.txt":
 			body, ok := f.sums[tag]
