@@ -71,8 +71,14 @@ Flags:
   --min-age D       how old a release must be before an unattended install takes it
                     (default 6h, matching cortex's own update.wait). 0 disables it
   --keep-backup     leave <target>.old in place after a successful update
+  --self-update     replace THIS updater with the one from the newest release. The
+                    previous binary is kept as cortex-portable-updater-old-<version>
+  --prune-old       delete those kept copies
   --yes             do not ask. The plan still prints
   --version         print this updater's version
+
+--check reports on both binaries: the cortex-portable it would update, and this
+updater itself. A release tarball holds both, so updating either is one download.
 
 What it writes: the binary at --target, and a staging directory it deletes. Nothing
 else -- not your home directory, not any cortex-portable directory.
@@ -87,7 +93,8 @@ the same property.
 // Kept beside the parser so a new flag added below without a line here shows up as a
 // flag the error message does not know about.
 var knownFlags = []string{"--target", "--check", "--ref", "--restart", "--force",
-	"--min-age", "--keep-backup", "--yes", "--version", "--help"}
+	"--min-age", "--keep-backup", "--yes", "--version", "--help",
+	"--self-update", "--prune-old"}
 
 type opts struct {
 	target     string
@@ -97,12 +104,22 @@ type opts struct {
 	force      bool
 	yes        bool
 	keepBackup bool
+	selfUpdate bool
+	pruneOld   bool
 	minAge     time.Duration
 }
 
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
+	// A bare `version`, as well as --version. Both binaries in a release must answer
+	// the same spelling: release.Executable verifies a download by running
+	// `<binary> version`, and an updater that only knew --version failed that check and
+	// reported itself unrunnable -- which blocked --self-update entirely.
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Printf("cortex-portable-updater %s\n", selfVersion)
+		return 0
+	}
 	o := opts{minAge: minAgeDefault}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -151,6 +168,10 @@ func run(args []string) int {
 			o.yes = true
 		case a == "--keep-backup":
 			o.keepBackup = true
+		case a == "--self-update":
+			o.selfUpdate = true
+		case a == "--prune-old":
+			o.pruneOld = true
 		case a == "--version":
 			fmt.Printf("cortex-portable-updater %s\n", selfVersion)
 			return 0
@@ -167,6 +188,23 @@ func run(args []string) int {
 			return 2
 		}
 	}
+	switch {
+	case o.pruneOld:
+		removed, err := updater.PruneOld()
+		if err != nil {
+			return fail(err)
+		}
+		if len(removed) == 0 {
+			fmt.Println("no kept copies of this updater to remove")
+			return 0
+		}
+		for _, r := range removed {
+			fmt.Println("removed", r)
+		}
+		return 0
+	case o.selfUpdate:
+		return selfUpdate(o)
+	}
 	return update(o)
 }
 
@@ -178,6 +216,87 @@ func parseAge(v string) (time.Duration, error) {
 		return time.Duration(d) * 24 * time.Hour, nil
 	}
 	return time.ParseDuration(v)
+}
+
+// selfUpdate replaces the running updater.
+//
+// Separate from update() and mutually exclusive with it, because after ReplaceSelf the
+// code still executing is the OLD code: going on to update cortex-portable too would do
+// that with the binary just replaced, and report success for a version never run.
+func selfUpdate(o opts) int {
+	self, err := updater.SelfPath()
+	if err != nil {
+		return fail(err)
+	}
+	var rel *release.Release
+	if o.ref != "" {
+		rel, err = release.Pinned(o.ref)
+	} else {
+		rel, err = release.Latest()
+	}
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Printf("this updater  %s\n", selfVersion)
+	fmt.Printf("available     %s   (tag %s)\n", rel.Version, rel.Tag)
+	fmt.Printf("path          %s\n", self)
+
+	cmp, ok := version.Compare(selfVersion, rel.Version)
+	switch {
+	case o.ref != "":
+	case !ok:
+		fmt.Printf("\n%s cannot be ordered against %s, so this will not decide for you:\n\n"+
+			"    %s --self-update --ref %s --yes\n", orDash(selfVersion), rel.Version,
+			selfPath(), rel.Version)
+		return 1
+	case cmp >= 0:
+		fmt.Println("\nthis updater is already current.")
+		return 0
+	}
+
+	fmt.Printf("\nThis will:\n  download   %s\n  verify     against %s\n"+
+		"  replace    %s\n  keep       %s-old-%s\n\nNothing else is written.\n",
+		rel.AssetURL, rel.ChecksumsURL, self, self, orDash(selfVersion))
+	if !o.yes && !ask() {
+		fmt.Println("not approved; nothing was changed")
+		return 0
+	}
+
+	stage, beside, err := release.StageDir(self)
+	if err != nil {
+		return fail(err)
+	}
+	defer os.RemoveAll(stage)
+	if !beside {
+		fmt.Printf("note: staging in %s rather than beside the binary\n", stage)
+	}
+	fmt.Println("downloading...")
+	staged, err := rel.Download(stage, release.BinaryUpdater)
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Println("verified.")
+	if err := release.Executable(staged); err != nil {
+		return fail(err)
+	}
+	if _, err := updater.ReplaceSelf(staged, selfVersion, os.Stdout); err != nil {
+		return fail(err)
+	}
+	fmt.Printf("\nnow at %s. Re-run it for anything else: this process is still the old "+
+		"binary.\n", rel.Version)
+	return 0
+}
+
+// ask puts the one question these commands ask.
+func ask() bool {
+	fmt.Print("\nProceed? [y/N] ")
+	var answer string
+	_, _ = fmt.Scanln(&answer)
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
+	}
+	return false
 }
 
 func update(o opts) int {
@@ -240,10 +359,12 @@ func update(o opts) int {
 		return 1
 	case cmp >= 0:
 		fmt.Println("\nalready up to date.")
+		reportSelf(rel)
 		return 0
 	}
 	if o.check {
 		fmt.Printf("\nan update is available: %s -> %s\n", orDash(installed), rel.Version)
+		reportSelf(rel)
 		return exitUpdateAvailable
 	}
 
@@ -281,16 +402,9 @@ func update(o opts) int {
 		}
 	}
 	fmt.Println("\nNothing outside those two paths is written.")
-	if !o.yes {
-		fmt.Print("\nProceed? [y/N] ")
-		var answer string
-		_, _ = fmt.Scanln(&answer)
-		switch strings.ToLower(strings.TrimSpace(answer)) {
-		case "y", "yes":
-		default:
-			fmt.Println("not approved; nothing was changed")
-			return 0
-		}
+	if !o.yes && !ask() {
+		fmt.Println("not approved; nothing was changed")
+		return 0
 	}
 
 	stage, beside, err := release.StageDir(t.Path)
@@ -304,7 +418,7 @@ func update(o opts) int {
 	}
 
 	fmt.Println("downloading...")
-	staged, err := rel.Download(stage)
+	staged, err := rel.Download(stage, release.BinaryPortable)
 	if err != nil {
 		return fail(err)
 	}
@@ -351,6 +465,26 @@ func update(o opts) int {
 	}
 	fmt.Printf("\nnow at %s\n", rel.Version)
 	return 0
+}
+
+// reportSelf says whether the updater itself is current.
+//
+// On --check, because somebody asking "is anything out of date" means both binaries, and
+// having to know to ask a second time is the kind of gap that leaves a stale updater in
+// place for months -- which is exactly what happened with the one that shipped in
+// v0.10.4-portable.1 and could not download anything.
+func reportSelf(rel *release.Release) {
+	cmp, ok := version.Compare(selfVersion, rel.Version)
+	switch {
+	case !ok:
+		fmt.Printf("\nthis updater is %s, which has no place in the version sequence. To put it on "+
+			"a release:\n    %s --self-update --ref %s --yes\n", orDash(selfVersion), selfPath(), rel.Version)
+	case cmp < 0:
+		fmt.Printf("\nthis updater is also out of date (%s -> %s):\n    %s --self-update\n",
+			selfVersion, rel.Version, selfPath())
+	default:
+		fmt.Printf("\nthis updater is current (%s).\n", selfVersion)
+	}
 }
 
 // selfPath is how to spell this binary in a command the reader can paste. argv[0] as

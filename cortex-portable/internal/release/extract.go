@@ -10,8 +10,12 @@ import (
 	"strings"
 )
 
-// binaryName is the file expected inside a release tarball.
-const binaryName = "cortex-portable"
+// The two binaries a release tarball holds. Both are extracted by name and nothing
+// else is unpacked (see extractBinary).
+const (
+	BinaryPortable = "cortex-portable"
+	BinaryUpdater  = "cortex-portable-updater"
+)
 
 // extractBinary pulls the one file this updater cares about out of tgz and returns its
 // path. The rest of the archive is ignored rather than unpacked.
@@ -29,7 +33,7 @@ const binaryName = "cortex-portable"
 // "../../cortex-portable" has a base of "cortex-portable" and would otherwise match.
 // Taking the base means the entry's directory components are discarded rather than
 // honoured, so no entry can steer the write.
-func extractBinary(tgz, dir string) (string, error) {
+func extractBinary(tgz, dir, binaryName string) (string, error) {
 	f, err := os.Open(tgz)
 	if err != nil {
 		return "", err
@@ -112,16 +116,28 @@ func StageDir(target string) (dir string, besideTarget bool, err error) {
 //
 // Checked by running the staged binary's own `version`, which is the cheapest thing it
 // can do and also confirms it is this program rather than some other file of the right
-// name.
+// name. Both binaries answer `version` with a line beginning "cortex-portable", which
+// is what makes one check serve both.
 func Executable(path string) error {
-	out, err := runVersion(path)
+	// BOTH spellings, in this order. `version` is what both current binaries answer,
+	// and --version is the fallback for an older updater being installed by --ref: the
+	// releases up to v0.10.4-portable.3 shipped an updater that had only the flag, and a
+	// check that knew one spelling reported those as unrunnable.
+	out, err := runVersion(path, "version")
 	if err != nil {
-		return fmt.Errorf("the downloaded binary will not run (%w).\n\n"+
-			"  If it was staged under %s, that filesystem may be mounted noexec; the update was "+
-			"not applied and the existing binary is untouched", err, os.TempDir())
+		var ferr error
+		out, ferr = runVersion(path, "--version")
+		if ferr != nil {
+			return fmt.Errorf("the downloaded binary will not run.\n\n"+
+				"  `%s version` failed: %v\n  `%s --version` failed: %v\n\n"+
+				"  If it was staged under %s, that filesystem may be mounted noexec. Either way the "+
+				"update was NOT applied and the existing binary is untouched",
+				filepath.Base(path), err, filepath.Base(path), ferr, os.TempDir())
+		}
 	}
 	if !strings.Contains(out, "cortex-portable") {
-		return fmt.Errorf("the downloaded binary does not identify itself as cortex-portable:\n%s", out)
+		return fmt.Errorf("the downloaded binary runs but does not identify itself as "+
+			"cortex-portable. It printed:\n%s", out)
 	}
 	return nil
 }

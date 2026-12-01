@@ -421,7 +421,7 @@ func TestFakeServerRedirectsAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rel.Download(t.TempDir()); err != nil {
+	if _, err := rel.Download(t.TempDir(), release.BinaryPortable); err != nil {
 		t.Fatalf("downloading through a redirect failed: %v", err)
 	}
 	if f.hits["asset-redirect"] == 0 {

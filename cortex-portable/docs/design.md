@@ -1054,7 +1054,44 @@ service makes — "attached sessions lose the request in flight and retry it" �
 portable instance has no second process to hand over to, so it cannot be closed here.
 `--check` exists so that unattended use can pick its own moment.
 
-### 7.5 What the verification does and does not prove
+### 7.5 Updating the updater itself
+
+The updater is the one binary nothing else can replace, so it replaces itself.
+
+**A process can rename its own executable on Unix.** It holds an open inode and keeps
+running from it regardless of what the path now points to; what fails is *writing into*
+the file (`ETXTBSY` on Linux). So both steps are renames, as in §7.4, and the consequence
+to keep in mind is that after the swap **the code still executing is the old code**.
+`--self-update` therefore does nothing else and says so: a run that went on to update
+`cortex-portable` too would be doing it with the binary it had just replaced, and
+reporting success for a version it never ran.
+
+**The previous binary is kept, by name:** `cortex-portable-updater-old-<version>`, and
+**not deleted afterwards** — unlike the `.old` that §7.4 removes once `/healthz` answers.
+Two reasons, and the first is not hypothetical:
+
+- The updater is the recovery tool. If a new one cannot resolve releases — which is
+  exactly what shipped in `v0.10.4-portable.1` — then deleting the one that worked leaves
+  no way back but a manual download.
+- Verification is weaker here. `cortex-portable` proves itself by serving `/healthz`; an
+  updater can only be asked its version, which a broken build may well answer correctly.
+
+`--prune-old` removes the kept copies when the user is satisfied, which keeps the
+decision theirs.
+
+**`--check` reports on both binaries**, because somebody asking "is anything out of
+date" means both, and having to know to ask twice is how a stale updater survives for
+months. It is the failure that actually happened.
+
+**One trap, found by doing it.** `release.Executable` verifies a download by running
+`<binary> version` — and the updater had only `--version`, no bare subcommand. So the
+check reported the freshly downloaded updater as unrunnable and refused, with a message
+guessing at a `noexec` mount. Nothing was installed, which is the fail-safe behaving, but
+self-update was impossible. Both binaries now answer `version`, and the check tries
+`--version` as a fallback so that a new updater can still verify an older one installed
+by `--ref`.
+
+### 7.6 What the verification does and does not prove
 
 `checksums.txt` is served by the same host as the artifact it describes, so verifying
 against it proves the download was not **corrupted** — a truncated transfer, a cache

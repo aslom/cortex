@@ -105,6 +105,29 @@ silently — next on my list is a conformance test that parses this repo's pinne
 2. The nine environment-variable names live in `cmd/agentop` (`package main`), so every
    other consumer copies them. A small `core/agentenv` would make it one derivation.
 
+### Keeping it current
+
+`cortex-portable-updater` ships in the same tarball. It resolves the newest release the
+way cortex's own installer does — reading the tag off where `/releases/latest` redirects,
+*without* following it, because the API allows 60 unauthenticated requests an hour per IP
+shared behind a NAT and exhausting it is what broke the documented one-liner install —
+verifies the download against the release's `checksums.txt`, replaces the binary by atomic
+rename, and keeps the old one until the new one has proven it starts. `--restart` stops a
+running instance by SIGINT (never SIGKILL by default: that discards up to a minute of
+cost-ledger history) and brings it back in the same directory with the flags it was
+started with, which the descriptor records for that purpose. It can also replace itself,
+keeping `cortex-portable-updater-old-<version>`.
+
+Two judgements borrowed from cortex's auto-update and worth keeping: a release is not
+installed unattended until it is six hours old, so a bad one has a window in which nobody
+has taken it; and a `dev` build is never ordered against a release, because guessing a
+position for it is how an updater downgrades somebody's working tree.
+
+Versions are the upstream version plus a mandatory counter — `v0.10.4-portable.1` — and
+the counter is mandatory for a reason worth stating: semver ranks a prerelease *below* its
+release, so with a bare `v0.10.4` as the first release, `v0.10.4-portable.2` would sort
+below it and a stock semver comparison would refuse the update.
+
 ### Where it is
 
 Branch **`cortex-live-distribution`** of my fork, in one directory:
@@ -129,6 +152,12 @@ Tested end to end with a simulated agent and a simulated LLM (no network, no
 credentials), asserting that the certificate the agent was served was minted by the
 embedded CA — i.e. the traffic really was terminated and re-signed, not tunnelled — plus
 a negative control that the same request fails without the proxy.
+
+Also designed but not built, and listed with the rest in
+`cortex-portable/docs/feature-comparison.md`: anonymous usage stats with first-run
+consent (opt-**in**, unlike most tools, because this one's promise is that it writes
+nothing you did not approve), a conformance test against this repo's `cmd/cortex/main.go`,
+a two-sandbox seatbelt suite, and a handful of plugins and read-only subcommands.
 
 Happy to split this differently, or to turn the two findings above into their own PRs if
 they'd be welcome.

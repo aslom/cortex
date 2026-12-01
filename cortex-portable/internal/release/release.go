@@ -300,12 +300,15 @@ func lastModified(url string) time.Time {
 }
 
 // Download fetches the release's asset into dir, verifies it against the release's
-// checksums.txt, extracts the binary, and returns its path.
+// checksums.txt, extracts binaryName from it, and returns that file's path.
+//
+// binaryName is BinaryPortable or BinaryUpdater: one tarball holds both, so updating
+// either costs the same single download.
 //
 // Verify-then-use, in that order and in a staging directory: nothing the caller owns is
 // touched until the bytes are known to be the right ones, so a failed or tampered
 // download costs nothing.
-func (r *Release) Download(dir string) (string, error) {
+func (r *Release) Download(dir, binaryName string) (string, error) {
 	sums, err := r.fetchChecksums()
 	if err != nil {
 		return "", err
@@ -329,7 +332,7 @@ func (r *Release) Download(dir string) (string, error) {
 			"exactly like this); a second failure means the release or the network is not to be "+
 			"trusted", r.AssetName, want, got)
 	}
-	return extractBinary(tgz, dir)
+	return extractBinary(tgz, dir, binaryName)
 }
 
 func (r *Release) fetchChecksums() (map[string]string, error) {

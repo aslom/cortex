@@ -12,9 +12,9 @@ import (
 // downloaded binary is untrusted input, and running it at all is a decision worth
 // being able to review in isolation. It is run with no arguments beyond `version`, no
 // inherited stdin, and a short deadline.
-func runVersion(path string) (string, error) {
+func runVersion(path, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, path, arg).CombinedOutput()
 	return string(out), err
 }

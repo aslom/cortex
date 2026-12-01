@@ -28,7 +28,9 @@ keep asking.
 | §5 One directory, approval, refusals, loopback only | **Done** |
 | §6.1–6.4 `run` / `env` / `exec` / `rm`, discovery, per-agent | **Done** |
 | §6.5 `--isolate`, TUI, `--generate-ca` | **Not built** (out of scope in the design) |
-| §7 `cortex-portable-updater` | **Designed, not built** — §7.1 summarises how cortex's installer and auto-update work; §7.2–7.5 design the updater, the PID-plus-identity check and the rollback |
+| §7 `cortex-portable-updater` | **Built and proven against real GitHub releases.** Resolve, verify, replace, roll back, restart, and `--self-update` |
+| §8 release workflow | **Built**: `.github/workflows/cortex-portable-release.yml`, three jobs, 4-way matrix, caching, and a gate that fails the release if any existing upstream file is modified |
+| Version scheme (`internal/version`) | **Built**: upstream version plus a mandatory `-portable.N` counter, ordered as a tuple |
 | §6.7.1 `tool-prune` / `inference-router`, §6.7.3 `--export-dir`, §6.7.4 `egress_allow_hosts`, §6.7.5 `observe` | **Not built** — designed, ordered by value in §6.7 |
 | §7 The two-sandbox seatbelt suite | **Not built** — replaced by a hermetic in-process suite; see §6 |
 | §8 Build and release | **Done**; `make` itself unverified here, see §7 |
@@ -393,6 +395,40 @@ Two lessons worth keeping:
   mechanical check that would have caught this — compare `grep '^## '` before and after —
   costs nothing and was not being run.
 
+### j. The updater was proven end to end, and four of its assumptions were wrong
+
+`.1`, `.2` and `.3` were published from the workflow and the whole chain was exercised
+against real GitHub, not a fake:
+
+| | |
+|---|---|
+| resolution | `/releases/latest` → 302 → tag, read without following the redirect |
+| ordering | `v0.10.4-portable.2` → `.3` reported as an update, exit 10 |
+| the age rule | refused a release two minutes old; `--min-age 0` installed it |
+| download | asset fetched, SHA-256 matched the published `checksums.txt` by hand |
+| replace | atomic rename, old binary kept until the new one answered |
+| self-update | replaced the running updater, kept `…-old-v0.10.4-portable.1`, which still runs |
+
+Four assumptions failed in ways no local test could have shown, and each is a class:
+
+1. **One HTTP client for two jobs.** Resolution must not follow redirects; downloads must.
+   `--check` worked and every download failed with `HTTP 302`. The fake served assets
+   directly, which is how it passed — *a fake easier than the real thing tests less than
+   it appears to*. It now redirects, with a test guarding that it still does.
+2. **A tag matching upstream's filters.** `v0.10.4-portable.1` matches `tags: ['v*']`, so
+   it triggered cortex's whole release machinery and not the portable workflow. Hence the
+   `portable-` prefix.
+3. **A gate diffed against upstream HEAD** rather than the recorded base, so upstream's
+   own later commits read as ours. `.upstream-base` fixed it.
+4. **`release.Executable` ran `<binary> version`**, and the updater had only `--version`.
+   It declared the freshly downloaded updater unrunnable and guessed at a `noexec` mount.
+   Nothing was installed — the fail-safe worked — but self-update was impossible.
+
+A fifth was a misdiagnosis of mine rather than a bug: a `--check` failure I attributed to
+a stale binary and then to a leftover `HTTPS_PROXY` turned out, on the evidence, to be
+GitHub's own CDN lag — `/releases` returned empty while both releases existed. The
+durable fix was not a code change but making the error quote what it observed.
+
 ## 7. Known limitations of this verification
 
 Stated so nothing here is read as stronger than it is.
@@ -421,6 +457,8 @@ Stated so nothing here is read as stronger than it is.
   script as a whole is unproven.
 - **One real external call was made by hand**, not in the suite: `api.anthropic.com`
   with a junk key, returning 401. The suite itself touches no network.
+- **`--prune-old` is untested against a release**, because the binary `--self-update`
+  installs is `v0.10.4-portable.3`, which predates that flag. Proven only locally.
 - **The embedded viewer was not seen rendering.** It launches, prints its notices and
   reaches bubbletea's terminal setup, then fails with `could not open a new TTY: open
   /dev/tty: device not configured` — this sandbox has no terminal. The wiring is

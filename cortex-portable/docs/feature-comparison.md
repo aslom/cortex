@@ -14,6 +14,28 @@ Verdicts used throughout:
 
 ---
 
+## Still not implemented, in one place
+
+Everything below is named in the design; this is the short list so nobody has to assemble
+it from three documents.
+
+| Not built | Where it is designed | Cost |
+|---|---|---|
+| **Anonymous usage stats** — first-run consent, device id, counters, crash capture | §7 of this file, and `internal/stats` (consent record and device id exist; the prompt, the counters and the crash capture do not) | The design decisions are made (opt-**in**, everything inside the portable directory, re-ask only when the field set grows). What is missing is the wiring and, more importantly, somewhere to send to — see below |
+| **A place to receive stats** | nothing yet | The open question. A collector means a server, a privacy policy and a host. The local-file-plus-explicit-send shape needs none of those and is the honest first step |
+| **The upstream conformance test** | design §2.5 | The largest correctness gap: the forward proxy is configured by nine struct-field assignments with usable zero values, so a tenth added upstream compiles here and silently loses a behaviour |
+| **The two-sandbox seatbelt suite** | design §8 | `sandbox-exec` is shimmed in the environment this was built in, so the profiles were never run against anything real |
+| **`--export-dir`** | design §6.7.3 | The records live in the directory and `rm` deletes them; this is how a trial's measurements outlive it |
+| **`tool-prune`, `inference-router`** | design §6.7.1 | Two build tags and two config entries. `tool-prune` also brings back a token-savings story, which `context-guru` cannot provide here |
+| **`egress_allow_hosts`** | design §6.7.4 | One config key, and the only item that makes the tool *safer* rather than more capable |
+| **`cost`, `pricing`, `pipeline` as subcommands** | design §6.7.2 | Formatted reads of endpoints already served; `curl` works today |
+| **`--isolate`** (redirect the child's `$HOME`) | design §6.5 | Would extend the guarantee to the agent, at the cost of a config directory with none of the user's logins in it |
+| **`--prune-old` proven against a release** | — | Works locally; the binary `--self-update` installs predates the flag |
+
+Blocked upstream rather than unbuilt: `context-guru`'s unconfigurable state path,
+`script`'s hard-coded `~/.cortex/plugins`, `cpex`'s cgo requirement, and the nine
+environment-variable names living in `cmd/agentop`'s `main` package.
+
 ## What is already here
 
 **The server:** the forward proxy, the TLS bridge, the plugin pipeline, the session store,
@@ -24,6 +46,10 @@ stats/`/config` endpoint, health, `pprof` on loopback, and the three parsers.
 JSON, per-agent additions, server discovery with an identity check, `export`, and `rm`.
 
 **The viewer:** `agentop observe` — agentop's own TUI, embedded.
+
+**The updater:** `cortex-portable-updater` — resolve, verify, replace, restart, and
+`--self-update`. Proven against real GitHub releases, with a release workflow that
+publishes four platforms and refuses to ship if any existing upstream file is modified.
 
 And the directory itself is portable: copy or move it and its config is rewritten to
 match.
