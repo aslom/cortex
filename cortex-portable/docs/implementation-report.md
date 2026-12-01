@@ -429,6 +429,71 @@ a stale binary and then to a leftover `HTTPS_PROXY` turned out, on the evidence,
 GitHub's own CDN lag — `/releases` returned empty while both releases existed. The
 durable fix was not a code change but making the error quote what it observed.
 
+### k. "The client must read the server's trust files" was never true
+
+The sandbox case came back a third time, and the third report was the one that found the
+real mistake. `exec` in a seatbelt sandbox confined to one directory, server running
+elsewhere: all five CA variables unset, note reading "permission denied", advice
+`ca > ca.crt`. Accurate, and still wrong, because the requirement was **no new files in
+that directory**. The user's question was the whole diagnosis: *why would I need to write
+`ca.crt`? just use embedded `ca.crt` then call exec?*
+
+Two statements had been welded together, and only the first is true:
+
+1. Every mechanism for trusting a CA names a **file** — `NODE_EXTRA_CA_CERTS`,
+   `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`. None takes
+   bytes. Claude Code is Node, so this is not negotiable.
+2. Therefore the client must read the **server's** `trust/`. **No.** The CA is embedded
+   and byte-identical in every copy of the binary. (1) says a file must exist; it says
+   nothing about whose, where, or for how long.
+
+Every earlier fix had improved the *message* about an unreadable directory — distinguishing
+denied from missing, degrading instead of refusing, adding `ca` and `--ca-file`. All of it
+was work on the symptom. The constraint had been treated as immovable without being
+checked, which is the class of error worth naming: **a limitation inherited from an
+implementation detail reads exactly like a limitation of the problem.**
+
+**The clever mechanism failed, and measurement is the only reason that is known.** First
+attempt: a temp file, `unlink`ed while keeping the fd, handed to the child as `/dev/fd/3`.
+Nothing named in any directory, gone even on `kill -9`. On macOS:
+
+```
+read 1 ok: 71 bytes, starts "-----BEGIN CERTIFICATE-----"
+read 2 ok: 0 bytes
+```
+
+Opening `/dev/fd/N` shares the parent's file description, **offset included**. A loader
+that reads the CA once works; one that reads it twice gets an empty trust store and fails
+every verification with no useful error. Shipping that would have produced a bug reported
+as "TLS sometimes fails" and chased for days. `TestTheFileCanBeReadMoreThanOnce` is named
+after it.
+
+What shipped is dull and correct: `os.CreateTemp` in `$TMPDIR` (else `/tmp`, else the
+current directory — **`/tmp` is denied in this very sandbox**, measured), 0600, removed
+when the child exits. `exec` only; `env` prints paths a shell keeps, so a disappearing one
+would be worse than an unset variable.
+
+Verified against the real thing rather than a fixture — a cortex-portable running in
+another sandbox whose `trust/` this process genuinely could not `ls`:
+
+```
+HTTP 401  via-proxy=1  ssl_verify=0
+```
+
+`ssl_verify=0` is OpenSSL confirming verification succeeded against the embedded CA; `401`
+is Anthropic answering. The directory was empty before and after.
+
+**The promise moved, and it is written down rather than glossed.** `exec` creates no file
+in any directory you chose and nothing that outlives the command — weaker than "writes
+nothing anywhere", which still holds whenever the server's files are readable. The
+alternative was `exec` not working in a sandbox at all.
+
+The guarantee stays structural, via a gap the existing audit could not see: the AST audit
+over `clientenv` would **not** catch materialising moving into it, because
+`childca.Materialise` contains no `os.Create` of its own. So the import graph carries it
+(`TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath`), mutation-checked by
+pointing the rule at a package `clientenv` really does import and confirming it fails.
+
 ## 7. Known limitations of this verification
 
 Stated so nothing here is read as stronger than it is.

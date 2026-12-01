@@ -134,45 +134,57 @@ func TestClientPathContainsNoWriteCall(t *testing.T) {
 	}
 }
 
-// TestTheEmbeddedCAIsReachableFromOneePlaceOnly keeps the public signing key off every
-// path but the one that needs it. A CA that can be reached from anywhere is a CA that
-// will eventually be used somewhere it should not be.
-func TestTheEmbeddedCAIsReachableFromOnePlaceOnly(t *testing.T) {
+// TestTheEmbeddedSigningKeyIsReachableFromOnePlaceOnly.
+//
+// This used to forbid IMPORTING internal/embedca outside two files, which conflated two
+// very different things. The package exposes the public CERTIFICATE and the private KEY,
+// and only the second needs guarding: the certificate is published to disk for every
+// agent to read, and `cortex-portable ca` prints it to stdout on purpose, because a
+// sandboxed client cannot reach the server's copy and the bytes are identical anyway.
+//
+// So the rule is now about the symbols that yield the KEY. That is the thing whose blast
+// radius is "anyone who can reach it can mint a certificate for any host a trusting
+// process will accept", and what bounds it is how few places can call these.
+func TestTheEmbeddedSigningKeyIsReachableFromOnePlaceOnly(t *testing.T) {
 	root := repoRoot(t)
-	const caPkg = "internal/embedca"
+	keySymbols := []string{"embedca.KeyPEM", "embedca.PrivateKey", "embedca.Source"}
+	allowed := map[string]bool{
+		filepath.Join("internal", "live", "setup.go"): true,
+		filepath.Join("internal", "live", "serve.go"): true,
+	}
 	var offenders []string
 	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") {
 			return err
 		}
 		rel, _ := filepath.Rel(root, p)
-		if strings.HasPrefix(rel, caPkg) {
-			return nil // the package itself
+		// Skip the package that OWNS the key, and this package, which names these
+		// symbols as string literals in order to forbid them. A rule that matches its
+		// own statement reports itself, which is true and useless.
+		if strings.HasPrefix(rel, filepath.Join("internal", "embedca")) ||
+			strings.HasPrefix(rel, filepath.Join("internal", "guard")) || allowed[rel] {
+			return nil
 		}
 		b, rerr := os.ReadFile(p)
 		if rerr != nil {
 			return rerr
 		}
-		if !strings.Contains(string(b), modulePath+"/"+caPkg) {
-			return nil
+		for _, sym := range keySymbols {
+			if strings.Contains(string(b), sym) {
+				offenders = append(offenders, rel+" calls "+sym)
+			}
 		}
-		// Permitted: the two files that must materialize or validate it.
-		switch rel {
-		case filepath.Join("internal", "live", "setup.go"), filepath.Join("internal", "live", "serve.go"):
-			return nil
-		}
-		offenders = append(offenders, rel)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(offenders) > 0 {
-		t.Errorf("these files import the embedded CA package: %v.\n\n"+
-			"Its private key is PUBLIC, and what bounds that is how few places can reach it. "+
-			"Only internal/live/setup.go (which publishes the certificate) and "+
-			"internal/live/serve.go (which builds the in-memory source and checks the expiry) "+
-			"may.", offenders)
+		t.Errorf("the embedded CA's PRIVATE KEY is reachable from more than the two places that "+
+			"need it: %v.\n\nIts key is public, and what bounds that is how few places can reach "+
+			"it. Only internal/live/setup.go and internal/live/serve.go may. The public certificate "+
+			"-- embedca.CertPEM -- is fine anywhere, and `cortex-portable ca` prints it "+
+			"deliberately.", offenders)
 	}
 }
 
@@ -230,4 +242,33 @@ func repoRoot(t *testing.T) string {
 		t.Fatalf("locating the module root: %v", err)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath keeps the no-write
+// guarantee STRUCTURAL after internal/childca was added.
+//
+// childca materialises the embedded CA in a temp file so `exec` works where the server's
+// trust directory cannot be read. That is a write, and it is deliberate -- but it must
+// stay in cmd, where writes are allowed and visible, rather than migrating into
+// clientenv, whose whole claim is that it writes nothing. The AST audit over clientenv's
+// own files would NOT catch that: a call to childca.Materialise contains no os.Create of
+// its own, so the audit would pass while the guarantee quietly died.
+//
+// This closes that gap the way the original rules do: with the import graph, which no
+// comment can waive.
+func TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath(t *testing.T) {
+	const childca = "github.com/aslom/cortex-portable/internal/childca"
+	out, err := exec.Command("go", "list", "-deps", clientPkg).Output()
+	if err != nil {
+		t.Fatalf("go list -deps %s: %v", clientPkg, err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == childca {
+			t.Fatalf("%s imports %s (directly or through another package).\n\n"+
+				"childca WRITES a file -- a temporary one, for a child's lifetime. %s promises it "+
+				"writes nothing, and that promise is kept by childca not being reachable from it. "+
+				"Materialising belongs in cmd/cortex-portable, which passes the paths in as "+
+				"clientenv.Override.", clientPkg, childca, clientPkg)
+		}
+	}
 }

@@ -38,7 +38,7 @@ func trustDirWithBundle(t *testing.T) string {
 
 func TestDerive_AllNineVariables(t *testing.T) {
 	trust := trustDirWithBundle(t)
-	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentClaude)
+	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentClaude, Override{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,20 +68,72 @@ func TestDerive_AllNineVariables(t *testing.T) {
 	}
 }
 
-// TestDerive_RefusesWhenTheBundleIsMissing: four variables that REPLACE a trust store
-// pointed at a file that does not exist break every TLS call rather than degrading, so
-// this must fail now and say why.
-func TestDerive_RefusesWhenTheBundleIsMissing(t *testing.T) {
+// TestDerive_DegradesWhenTheBundleIsMissing.
+//
+// This used to assert a REFUSAL, and the refusal was wrong twice over: stricter than
+// cortex's own agentop, and it blamed a server that was already running. A missing
+// bundle must leave the four REPLACING variables unset -- pointing them at a file that
+// is not there breaks every https call the child makes, not just bridged ones -- while
+// still routing the child through the proxy and still trusting the bridge CA through
+// the one ADDITIVE variable.
+func TestDerive_DegradesWhenTheBundleIsMissing(t *testing.T) {
 	trust := trustDirWithBundle(t)
 	if err := os.Remove(filepath.Join(trust, livenames.BundleName)); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentAny)
-	if err == nil {
-		t.Fatal("Derive succeeded with no bundle on disk")
+	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentAny, Override{})
+	if err != nil {
+		t.Fatalf("Derive refused instead of degrading: %v", err)
 	}
-	if !strings.Contains(err.Error(), "REPLACE") {
-		t.Errorf("the refusal does not explain why a missing bundle is fatal: %v", err)
+	// The proxy still gets set: it needs nothing on disk.
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if e.Vars[k] == "" {
+			t.Errorf("%s is unset; the proxy variables need no files and must always be set", k)
+		}
+	}
+	// The additive one still gets set: ca.crt is there.
+	if e.Vars["NODE_EXTRA_CA_CERTS"] == "" {
+		t.Error("NODE_EXTRA_CA_CERTS is unset although ca.crt exists; it EXTENDS a trust store, " +
+			"so it is safe and is what lets the bridge be verified at all")
+	}
+	// And the four replacing ones do not.
+	for _, k := range []string{"SSL_CERT_FILE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"} {
+		if got, ok := e.Vars[k]; ok {
+			t.Errorf("%s is set to %q with no bundle on disk; that replaces the child's whole trust "+
+				"store with a missing file", k, got)
+		}
+	}
+	// And it says so, with the consequence rather than just the fact.
+	joined := strings.Join(e.Notes, " ")
+	for _, want := range []string{"REPLACE", "bridged", livenames.BundleName} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the note does not mention %q: %v", want, e.Notes)
+		}
+	}
+}
+
+// TestDerive_DegradesWhenEverythingIsMissing: never refuse. A child routed through the
+// proxy with no CA at all still reaches unbridged hosts, and the alternative -- not
+// running the command -- helps nobody.
+func TestDerive_DegradesWhenEverythingIsMissing(t *testing.T) {
+	trust := filepath.Join(t.TempDir(), "empty-trust")
+	if err := os.MkdirAll(trust, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentAny, Override{})
+	if err != nil {
+		t.Fatalf("Derive refused with an empty trust directory: %v", err)
+	}
+	if len(e.Vars) != 4 {
+		t.Errorf("got %d variables, want only the four proxy spellings: %v", len(e.Vars), e.Vars)
+	}
+	joined := strings.Join(e.Notes, " ")
+	// Both files named, in one note or several -- what matters is that neither is
+	// silently skipped.
+	for _, want := range []string{livenames.CACertName, livenames.BundleName} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("%s is not mentioned in the notes: %v", want, e.Notes)
+		}
 	}
 }
 
@@ -94,7 +146,7 @@ func TestDerive_PerAgentNotes(t *testing.T) {
 		AgentPi:       "session header",
 		AgentOpenCode: "background service",
 	} {
-		e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, agent)
+		e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, agent, Override{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,7 +163,7 @@ func TestDerive_PerAgentNotes(t *testing.T) {
 
 func TestApply_ReplacesExistingSpellings(t *testing.T) {
 	trust := trustDirWithBundle(t)
-	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentAny)
+	e, err := Derive(&Target{ForwardProxyAddr: livenames.ForwardProxyAddr, TrustDir: trust}, AgentAny, Override{})
 	if err != nil {
 		t.Fatal(err)
 	}

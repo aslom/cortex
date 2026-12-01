@@ -148,6 +148,30 @@ claude          # and anything else in this shell
 
 `env --format json` prints the same values for a script. Neither form writes anything.
 
+**In a sandbox, or anywhere the server's directory is off limits**, `exec` just works and
+creates nothing in your directory:
+
+```sh
+cd /some/empty/sandboxed/dir
+~/dl/cortex-portable exec -- claude
+```
+
+The bridge CA is **embedded in the binary** and byte-identical in every copy, so `exec`
+uses its own rather than the server's — it prints a note saying so — and puts it in a
+temporary file that is removed the moment the child exits. You do not need to copy
+`ca.crt`, and nothing is left behind.
+
+Two details worth knowing. `exec` places that file in `$TMPDIR`, or `/tmp` if that is
+unset, falling back to the current directory if a sandbox denies both. And `env` does
+**not** do this: it prints paths for your shell to keep, which outlive the command, so a
+file that vanished would leave you with a dangling path. In a sandbox, use `exec`, or make
+the file yourself:
+
+```sh
+cortex-portable ca > ca.crt            # the embedded CA; your shell does the writing
+eval "$(cortex-portable env --ca-file ./ca.crt)"
+```
+
 ### 3. See what it recorded
 
 ```sh

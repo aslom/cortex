@@ -63,3 +63,17 @@ func TestDescribePseudo(t *testing.T) {
 		t.Errorf("describePseudo accepted an unparsable timestamp: %q", d)
 	}
 }
+
+// TestVersionFlagAndSubcommand: both spellings must work.
+//
+// `--version` used to fail with "run: unknown flag --version", because the subcommand
+// split only treats a non-dash first argument as a command, so the flag fell through to
+// `run`. The subcommand worked and the flag did not -- and the flag is what most people
+// try first, and what release.Executable falls back to when verifying an older binary.
+func TestVersionFlagAndSubcommand(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		if code := run(args); code != 0 {
+			t.Errorf("run(%v) exited %d, want 0", args, code)
+		}
+	}
+}

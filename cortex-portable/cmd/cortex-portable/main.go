@@ -16,8 +16,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aslom/cortex-portable/internal/childca"
 	"github.com/aslom/cortex-portable/internal/clientenv"
 	"github.com/aslom/cortex-portable/internal/cliflags"
+	"github.com/aslom/cortex-portable/internal/embedca"
 	"github.com/aslom/cortex-portable/internal/live"
 	"github.com/aslom/cortex-portable/internal/livenames"
 	"github.com/aslom/cortex-portable/internal/view"
@@ -52,6 +54,7 @@ Usage:
   @SELF@ env [--for AGENT] [--format sh|json]
   @SELF@ exec [--for AGENT] -- COMMAND [ARG...]
   @SELF@ export [--since D] [--session ID]       content-free records, to stdout
+  @SELF@ ca                                      the embedded bridge CA, to stdout
   @SELF@ agentop observe [--endpoint URL]        agentop's traffic viewer, built in
   @SELF@ rm  [--dir DIR] [--yes]           delete the directory
   @SELF@ version
@@ -82,6 +85,9 @@ Flags for env and exec:
                     All nine variables go to every agent; --for adds what is specific,
                     including the two limits an environment alone cannot fix (bob, pi).
   --format sh|json  env only; sh is the default and is shell-quoted for eval
+  --ca-file PATH    use this CA file instead of the server's. For a sandboxed client
+                    that cannot read the server's directory: run the ca command first
+  --bundle-file PATH  likewise for the trust bundle (CA + this machine's roots)
 
 Reading and exporting what it records (the session API is on `+livenames.SessionAPIURL()+`):
 
@@ -124,6 +130,20 @@ func main() {
 }
 
 func run(args []string) int {
+	// The version and help FLAGS are handled before the subcommand split, because that
+	// split only treats a non-dash first argument as a command -- so `--version` fell
+	// through to `run`, which rejected it as an unknown flag. The `version` subcommand
+	// worked and the flag did not, which is the spelling most people try first.
+	if len(args) == 1 {
+		switch args[0] {
+		case "--version", "-v":
+			printVersion(os.Stdout)
+			return 0
+		case "-h", "--help":
+			fmt.Print(usageText())
+			return 0
+		}
+	}
 	cmd := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd, args = args[0], args[1:]
@@ -135,6 +155,8 @@ func run(args []string) int {
 		return cmdEnv(args)
 	case "exec":
 		return cmdExec(args)
+	case "ca":
+		return cmdCA(args)
 	case "export":
 		return cmdExport(args)
 	case "agentop":
@@ -264,7 +286,11 @@ func cmdEnv(args []string) int {
 	if len(rest) > 0 {
 		return usageErr("env takes no command; use `exec -- " + strings.Join(rest, " ") + "` to run one")
 	}
-	e, code := derive(agent)
+	// transient:false. `env` prints paths for a shell to keep -- `eval "$(... env)"`
+	// outlives this process -- so a file that disappears when this command exits would
+	// hand the shell a dangling path, which is worse than an unset variable. Where the
+	// server's own files cannot be read, `env` says so and names `ca > ca.crt`.
+	e, _, code := derive(agent, false)
 	if code != 0 {
 		return code
 	}
@@ -287,7 +313,11 @@ func cmdExec(args []string) int {
 	if len(argv) == 0 {
 		return usageErr("exec needs a command, for example: " + livenames.Self() + " exec -- claude")
 	}
-	e, code := derive(agent)
+	// transient:true. `exec` owns the child's whole lifetime, so a file that lives
+	// exactly that long is enough -- and it is what makes this command work in a
+	// directory with no access to the server's.
+	e, cleanup, code := derive(agent, true)
+	defer cleanup()
 	if code != 0 {
 		return code
 	}
@@ -303,6 +333,49 @@ func cmdExec(args []string) int {
 //
 // Deliberately no --out and no --gzip: this command lives in the half of the program
 // that writes nothing, and `> file` / `| gzip` already exist. See clientenv.Export.
+// cmdCA prints the embedded bridge CA certificate to stdout.
+//
+// # Why this exists
+//
+// The CA is compiled into this binary and is byte-identical in every copy, so needing
+// the SERVER's copy of it was an accident of implementation rather than a requirement.
+// It became visible in a sandbox: a client confined to its own directory cannot open the
+// server's trust directory at all, and `exec` then had no CA to offer a child even
+// though the bytes were sitting in its own read-only data.
+//
+// # Why stdout, and not a file
+//
+// Because `env`, `exec`, `export` and this command write nothing -- a property held by
+// an import-graph rule and an AST audit with an empty allowlist, not by intent. Printing
+// to stdout keeps that true and hands the decision to the shell:
+//
+//	cortex-portable ca > ca.crt
+//	cortex-portable exec --ca-file ./ca.crt -- claude
+//
+// The redirect is the user's write, in a place they chose and can reach. That is the
+// same reasoning as `export` having no --out.
+//
+// It needs no running server, which is the other half of the point.
+func cmdCA(args []string) int {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Print(usageText())
+			return 0
+		default:
+			return flagErr("ca", a, []string{"--help"})
+		}
+	}
+	pem, err := embedca.CertPEM()
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := os.Stdout.Write(pem); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
 func cmdExport(args []string) int {
 	var opt clientenv.ExportOptions
 	for i := 0; i < len(args); i++ {
@@ -483,6 +556,7 @@ func cmdRm(args []string) int {
 func parseClientFlags(args []string, allowFormat bool) (agent clientenv.Agent, format string, rest []string, code int) {
 	format = "sh"
 	forVal := ""
+	caFile, bundleFile := "", ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -513,6 +587,26 @@ func parseClientFlags(args []string, allowFormat bool) (agent clientenv.Agent, f
 				return "", "", nil, usageErr("--format takes sh or json, got " + v)
 			}
 			format = v
+		case a == "--ca-file" || strings.HasPrefix(a, "--ca-file="):
+			v := strings.TrimPrefix(a, "--ca-file=")
+			if v == a {
+				if i+1 >= len(args) {
+					return "", "", nil, usageErr("--ca-file needs a path")
+				}
+				i++
+				v = args[i]
+			}
+			caFile = v
+		case a == "--bundle-file" || strings.HasPrefix(a, "--bundle-file="):
+			v := strings.TrimPrefix(a, "--bundle-file=")
+			if v == a {
+				if i+1 >= len(args) {
+					return "", "", nil, usageErr("--bundle-file needs a path")
+				}
+				i++
+				v = args[i]
+			}
+			bundleFile = v
 		case a == "-h" || a == "--help":
 			fmt.Print(usageText())
 			return "", "", nil, 0
@@ -526,27 +620,96 @@ func parseClientFlags(args []string, allowFormat bool) (agent clientenv.Agent, f
 	if err != nil {
 		return "", "", nil, usageErr(err.Error())
 	}
+	// Stashed for derive(), which is the only caller: threading two more return values
+	// through would make the signature worse than a package-level pair used in one place.
+	overrideCA, overrideBundle = caFile, bundleFile
 	return a, format, rest, -1
 }
 
-func derive(agent clientenv.Agent) (clientenv.Env, int) {
+// overrideCA and overrideBundle are --ca-file and --bundle-file, for the case where the
+// server's trust directory cannot be read -- a sandboxed client -- and the user has
+// materialised the CA themselves with `ca`.
+var overrideCA, overrideBundle string
+
+// derive finds the server and builds the environment.
+//
+// transient says whether the caller can accept a CA file that lives only as long as the
+// command: true for `exec`, which runs the child itself, false for `env`, whose output a
+// shell keeps. It is a parameter rather than a global because the two answers are
+// genuinely different and both are right.
+//
+// The returned func undoes anything that was materialised. It is never nil, so a
+// deferred call needs no guard.
+func derive(agent clientenv.Agent, transient bool) (clientenv.Env, func(), int) {
+	noop := func() {}
 	t, err := clientenv.Find(mustCwd(), homeDir())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cortex-portable: %v\n", err)
 		// 1, not 2: nothing is wrong with how the command was typed.
-		return clientenv.Env{}, 1
+		return clientenv.Env{}, noop, 1
 	}
-	e, err := clientenv.Derive(t, agent)
+
+	over := clientenv.Override{CA: overrideCA, Bundle: overrideBundle}
+	cleanup := noop
+
+	// The sandbox case, answered instead of merely reported.
+	//
+	// The CA is EMBEDDED in this binary and byte-identical in every copy, so needing the
+	// server's copy of it was an accident of implementation. What is not negotiable is
+	// that every mechanism for trusting a CA -- NODE_EXTRA_CA_CERTS and the four that
+	// replace a trust store -- names a FILE, and none takes bytes. So for the child's
+	// lifetime, one exists.
+	//
+	// Only when all three hold: the caller can accept a transient file, the server's own
+	// files are unreadable, and the user did not already name their own with --ca-file.
+	if transient && over.CA == "" && over.Bundle == "" && !clientenv.TrustReadable(t) {
+		// TMPDIR first; the directory we are running in if a sandbox denies even that,
+		// since it is the one place we are certainly allowed to write. Nothing survives
+		// the command either way.
+		pem, perr := embedca.CertPEM()
+		m, merr := (*childca.Materialised)(nil), perr
+		if perr == nil {
+			// "" means childca's own default: $TMPDIR, or /tmp when it is unset.
+			m, merr = childca.Materialise(pem, "")
+			if merr != nil {
+				// A sandbox that denies TMPDIR too. The directory we are running in is
+				// the one place we are certainly allowed to write.
+				m, merr = childca.Materialise(pem, ".")
+			}
+		}
+		switch {
+		case merr != nil:
+			fmt.Fprintf(os.Stderr, "note: %v\n", merr)
+		default:
+			cleanup = m.Remove
+			over.CA, over.Bundle = m.CAPath, m.BundlePath
+			fmt.Fprintf(os.Stderr, "note: %s cannot be read from here, so the EMBEDDED bridge CA was "+
+				"used instead.\n", t.TrustDir)
+			fmt.Fprintf(os.Stderr, "      It is byte-identical to the server's, so nothing is lost. "+
+				"Written to a temporary\n      file for this command only, and removed when the child "+
+				"exits:\n          %s\n", m.CAPath)
+			if m.BundlePath == "" {
+				fmt.Fprintf(os.Stderr, "      No readable root-certificate bundle on this machine, so the four "+
+					"variables that\n      REPLACE a trust store are left unset; unbridged https keeps "+
+					"working.\n")
+			} else {
+				fmt.Fprintf(os.Stderr, "      Bundled with this machine's roots from %s.\n", m.Roots)
+			}
+		}
+	}
+
+	e, err := clientenv.Derive(t, agent, over)
 	if err != nil {
+		cleanup()
 		fmt.Fprintf(os.Stderr, "cortex-portable: %v\n", err)
-		return clientenv.Env{}, 1
+		return clientenv.Env{}, noop, 1
 	}
 	if t.Dir == "" {
 		// Never silent about which directory a session is being recorded into.
 		fmt.Fprintf(os.Stderr, "note: no %s was found from here; using the server listening on %s, "+
 			"which publishes its trust files in %s\n", livenames.DirName, livenames.StatsAddr, t.TrustDir)
 	}
-	return e, 0
+	return e, cleanup, 0
 }
 
 func absExisting(p string) (string, error) {

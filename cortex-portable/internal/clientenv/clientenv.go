@@ -239,9 +239,27 @@ func (e Env) Keys() []string {
 // machine, so a needless key in it is a liability — and the reason does not apply to a
 // process environment that lasts for one command. Here the asymmetry runs the other
 // way: a variable an agent ignores costs nothing, and a missing one fails silently.
-func Derive(t *Target, agent Agent) (Env, error) {
+// Override points the CA variables at files the caller supplies instead of the
+// server's. For a client that cannot read the server's directory -- a sandbox -- after
+// `cortex-portable ca > ca.crt` has put the embedded CA somewhere reachable.
+type Override struct {
+	CA     string
+	Bundle string
+}
+
+func Derive(t *Target, agent Agent, over Override) (Env, error) {
 	caPath := filepath.Join(t.TrustDir, livenames.CACertName)
 	bundlePath := filepath.Join(t.TrustDir, livenames.BundleName)
+	if over.CA != "" {
+		if abs, err := filepath.Abs(over.CA); err == nil {
+			caPath = abs
+		}
+	}
+	if over.Bundle != "" {
+		if abs, err := filepath.Abs(over.Bundle); err == nil {
+			bundlePath = abs
+		}
+	}
 	// The proxy URL is http:// deliberately. The scheme in a *_PROXY variable says how
 	// to reach the PROXY, not what the proxied request is; this forward proxy speaks
 	// plain HTTP and CONNECT-tunnels TLS, so https:// there would make clients attempt
@@ -249,21 +267,38 @@ func Derive(t *Target, agent Agent) (Env, error) {
 	proxyURL := "http://" + t.ForwardProxyAddr
 
 	e := Env{Vars: map[string]string{}}
+	// Always set: the proxy variables need nothing on disk, and routing the child
+	// through the proxy is the half that cannot fail for want of a file.
 	for _, k := range proxyVars {
 		e.Vars[k] = proxyURL
 	}
-	e.Vars[extendVar] = caPath
-	for _, k := range replaceVars {
-		e.Vars[k] = bundlePath
+
+	// The CA variables are set only for files this process can actually read, and a
+	// file it cannot is a NOTE, not a refusal.
+	//
+	// Three things were wrong with refusing here. It was stricter than cortex's own
+	// agentop, which runs the command and leaves the four replacing variables unset.
+	// It conflated "does not exist" with "cannot be read" -- a sandboxed client cannot
+	// open a server directory outside its own sandbox, and the file is there. And on
+	// that evidence it told the user to start a server that was already running, which
+	// is worse than unhelpful: it was false.
+	//
+	// What stays true is the reason the four replacing variables are handled carefully:
+	// they hand a tool its ENTIRE trust store, so naming an unreadable file breaks every
+	// https call it makes rather than only the bridged ones. The remedy is to leave them
+	// unset, not to refuse to run.
+	caState := readable(caPath)
+	bundleState := readable(bundlePath)
+	if caState == fileOK {
+		e.Vars[extendVar] = caPath
 	}
-	// The bundle is written by the server at startup, so its absence here means the
-	// server is not up -- and the four variables above REPLACE a trust store, so
-	// naming a file that does not exist breaks every TLS call the child makes rather
-	// than degrading. Fail now, with the reason.
-	if _, err := os.Stat(bundlePath); err != nil {
-		return Env{}, fmt.Errorf("%s does not exist yet. The server writes it at startup, and the four "+
-			"variables that name it REPLACE a tool's trust store, so a child pointed at a missing file "+
-			"would fail every https call. Start the server first: %s run", bundlePath, livenames.Self())
+	if bundleState == fileOK {
+		for _, k := range replaceVars {
+			e.Vars[k] = bundlePath
+		}
+	}
+	if caState != fileOK || bundleState != fileOK {
+		e.Notes = append(e.Notes, trustNote(caPath, bundlePath, caState, bundleState))
 	}
 
 	switch agent {
@@ -393,4 +428,87 @@ func Apply(env []string, e Env) []string {
 		out = append(out, k+"="+e.Vars[k])
 	}
 	return out
+}
+
+// fileState is why a trust file is or is not usable. The distinction matters because the
+// three cases need different advice, and an earlier version gave the wrong one for two
+// of them.
+type fileState int
+
+const (
+	fileOK      fileState = iota
+	fileMissing           // not there: the server has not written it
+	fileDenied            // there, or maybe there, but this process may not look
+)
+
+// TrustReadable reports whether this process can read the server's OWN trust files.
+//
+// It exists so a caller can decide, before deriving anything, whether the CA has to come
+// from somewhere else. False is not an error and not unusual: a client confined to its
+// own directory by a sandbox cannot open the server's, even though both files are there
+// and perfectly valid. The caller's answer to that is cmd/cortex-portable's, because the
+// answer involves a write and this package may not make one.
+//
+// This reads; it creates nothing, which is why it may live here.
+func TrustReadable(t *Target) bool {
+	if t == nil || t.TrustDir == "" {
+		return false
+	}
+	return readable(filepath.Join(t.TrustDir, livenames.CACertName)) == fileOK &&
+		readable(filepath.Join(t.TrustDir, livenames.BundleName)) == fileOK
+}
+
+func readable(path string) fileState {
+	f, err := os.Open(path) //nolint:gosec // a path this program composed from the server's own /config
+	if err == nil {
+		_ = f.Close()
+		return fileOK
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return fileDenied
+	}
+	return fileMissing
+}
+
+// trustNote explains what is unusable, what follows from it, and what to do -- which
+// differs completely between "missing" and "denied".
+func trustNote(caPath, bundlePath string, ca, bundle fileState) string {
+	var b strings.Builder
+	b.WriteString("this command is running without the bridge CA on hand:\n")
+	if ca != fileOK {
+		fmt.Fprintf(&b, "        %-18s %s\n", extendVar+":", describe(caPath, ca))
+	}
+	if bundle != fileOK {
+		fmt.Fprintf(&b, "        %-18s %s\n", "the four bundle vars:", describe(bundlePath, bundle))
+	}
+	b.WriteString("\n      Those four REPLACE a tool's whole trust store, so they are left unset rather\n" +
+		"      than pointed at a file that cannot be read -- the child keeps its own roots, and\n" +
+		"      unbridged hosts keep working while bridged ones fail verification.\n")
+	if ca == fileDenied || bundle == fileDenied {
+		// The sandbox case, and the one worth answering properly: the CA is embedded and
+		// identical in every copy of this binary, so it does not have to come from the
+		// server's directory at all.
+		b.WriteString("\n      PERMISSION DENIED, not missing. The server's directory is outside what this\n" +
+			"      process may read -- a sandbox, most likely. The bridge CA is EMBEDDED in this\n" +
+			"      binary and is byte-identical in every copy, so you do not need the server's:\n\n" +
+			"          " + livenames.Self() + " ca > ca.crt\n" +
+			"          " + livenames.Self() + " exec --ca-file ./ca.crt -- <command>\n\n" +
+			"      `ca` writes nothing itself; your shell does the redirect, somewhere you can\n" +
+			"      write. Or allow the server's trust directory in the sandbox profile.")
+	} else {
+		fmt.Fprintf(&b, "\n      The server writes both files when it starts. If it is running, look for a\n"+
+			"      warning in its output: the bundle is built from this machine's root\n"+
+			"      certificates and that step is non-fatal by design.\n\n"+
+			"          %s run", livenames.Self())
+	}
+	return b.String()
+}
+
+func describe(path string, st fileState) string {
+	switch st {
+	case fileDenied:
+		return path + " (permission denied)"
+	default:
+		return path + " (not there)"
+	}
 }

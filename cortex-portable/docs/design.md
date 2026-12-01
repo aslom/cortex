@@ -374,7 +374,7 @@ saying in words what the file is and that its CA is public — the first thing a
 copying it reads — and the config remains a plain, path-shaped, valid cortex config that
 any `/config` reader can consume (§6.4 depends on that).
 
-### 4.3 What must still be on disk, and why it cannot be less
+### 4.3 What must be on disk on the SERVER side, and why it cannot be less
 
 | File | Why |
 |---|---|
@@ -383,6 +383,83 @@ any `/config` reader can consume (§6.4 depends on that).
 
 The directory is `trust/`, not `ca/`: a directory called `ca` claims an authority lives
 there, and this one holds two public files.
+
+That table is about the server. The client side was assumed to follow from it for longer
+than it should have been, and it does not.
+
+### 4.3.1 The client needs no file of the server's at all
+
+**Symptom.** In a macOS seatbelt sandbox confined to one directory, with a
+cortex-portable running elsewhere, `exec` printed the proxy variables and left all five
+CA variables unset. Its note said "permission denied" and suggested `ca > ca.crt` —
+accurate, and still the wrong answer, because the user's requirement was a directory with
+**no new files in it**.
+
+**Why it was wrong.** Two things had been run together:
+
+1. *Every mechanism for trusting a CA names a file, and none takes bytes.* True, checked:
+   `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
+   `GIT_SSL_CAINFO` — all paths. Claude Code is Node, so this is not negotiable.
+2. *Therefore the client must read the server's `trust/`.* **False.** The CA is
+   **embedded** and byte-identical in every copy of the binary (§4.1). Needing the
+   *server's* copy was an accident of implementation. (1) demands that a file exist; it
+   says nothing about which directory, who wrote it, or how long it lives.
+
+**The mechanism that was tried first, and rejected on measurement.** A temp file,
+written, then `unlink`ed while keeping the fd, passed to the child as `ExtraFiles[0]` with
+the path `/dev/fd/3`. It is the appealing answer: the inode has no name from the moment it
+is created, so nothing is "created" as the filesystem sees it, and it vanishes even on
+`kill -9`.
+
+Measured on macOS, it is unsafe:
+
+```
+read 1 ok: 71 bytes, starts "-----BEGIN CERTIFICATE-----"
+read 2 ok: 0 bytes, starts "\x00\x00..."
+```
+
+Opening `/dev/fd/N` does not create an independent file description — it shares the
+parent's, **offset included**. A loader that reads a CA file once works; one that reads it
+twice gets an **empty trust store** and fails every verification, intermittently and with
+no useful error. That is a worse failure than the problem it solves, and it is precisely
+the kind a clever mechanism hides until production.
+
+**What is implemented.** `internal/childca`: `os.CreateTemp`, mode 0600, removed as soon
+as the child exits. Each `open()` gets its own offset, which is the one property that
+matters. `TestTheFileCanBeReadMoreThanOnce` is named after the failure above and would
+pass trivially on any correct implementation — which is the point, since it fails on the
+clever one.
+
+| | |
+|---|---|
+| **Where** | `$TMPDIR`, else `/tmp` (`os.TempDir()`). If both are denied — and **`/tmp` is denied in the sandbox this was built for**, measured: `mkdir /tmp/go-build…: operation not permitted` — it falls back to the directory it is running in. Nothing survives the command either way. |
+| **When** | Only when all three hold: the caller can accept a transient file, the server's own files are unreadable, and the user did not name their own with `--ca-file`. The normal case touches none of this and still writes nothing at all. |
+| **`exec` vs `env`** | `exec` only. `env` prints paths for a shell to keep — `eval "$(… env)"` outlives the process — so a disappearing path would be worse than an unset variable. `env` says so and names `ca > ca.crt`. |
+| **Bundle** | Built in memory as embedded CA + this machine's roots from the first readable platform bundle. With no readable roots, `BundlePath` is empty and the four *replacing* variables stay unset, so unbridged HTTPS keeps working rather than everything failing. |
+
+**The promise this bends, stated exactly rather than quietly.** `exec` creates **no file
+in any directory you chose, and nothing that outlives the command**. That is weaker than
+the "writes nothing anywhere" which still holds whenever the server's trust files are
+readable. The alternative was `exec` not working in a sandbox at all.
+
+**It stays structural.** `internal/clientenv` must not reach `internal/childca`: the AST
+audit over `clientenv` would *not* catch the migration, because a call to
+`childca.Materialise` contains no `os.Create` of its own. So the import graph carries it —
+`TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath` — and materialising lives in
+`cmd`, which passes the paths in as `clientenv.Override`.
+
+**Verified end to end, against a real server in another sandbox** whose `trust/` this
+process genuinely could not read (`ls`: *Operation not permitted*), from an empty
+directory:
+
+```
+$ ../cortex-portable exec -- curl -w '%{http_code} verify=%{ssl_verify_result}' \
+      https://api.anthropic.com/v1/models
+HTTP 401  via-proxy=1  ssl_verify=0
+```
+
+`ssl_verify=0` is OpenSSL reporting verification **succeeded**; `401` is Anthropic itself
+answering. Directory still empty afterwards, and no `cortex-portable-*.crt` anywhere.
 
 ### 4.4 How the material is stored in the cortex-portable repo
 
@@ -671,6 +748,12 @@ CI runner — is relayed, so the child is never orphaned holding an injected env
 **The guarantee's limit is stated wherever it is claimed:** it covers this binary, not the
 child. `exec -- claude` still lets `claude` write its own `~/.claude`. §6.5 is what can be
 done about that, and what it costs.
+
+**In a sandbox that cannot read the server's directory**, `exec` uses the **embedded** CA
+rather than the server's copy — byte-identical, so nothing is lost — in a temporary file
+that exists for the child's lifetime only. No file is created in your directory. §4.3.1
+has the mechanism, the `/dev/fd` variant that was rejected on measurement, and the exact
+wording of the promise that bends.
 
 ### 6.4 Discovery, and no silent fallback
 
