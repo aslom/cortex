@@ -37,7 +37,12 @@ type fakeReleases struct {
 	latest   string
 	tarballs map[string][]byte // tag -> tar.gz
 	sums     map[string]string // tag -> checksums.txt body
-	hits     map[string]int
+	// undated tags serve checksums.txt with NO Last-Modified, which is what makes the
+	// age rule inapplicable rather than satisfied. See publishUndated.
+	undated map[string]bool
+	// order is publication order, newest last, for the list endpoint.
+	order []string
+	hits  map[string]int
 }
 
 func newFakeReleases(t *testing.T) *fakeReleases {
@@ -45,6 +50,7 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 	f := &fakeReleases{
 		tarballs: map[string][]byte{},
 		sums:     map[string]string{},
+		undated:  map[string]bool{},
 		hits:     map[string]int{},
 	}
 	mux := http.NewServeMux()
@@ -58,6 +64,34 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 		}
 		w.Header().Set("Location", f.srv.URL+"/"+repo+"/releases/tag/"+release.TagPrefix+f.latest)
 		w.WriteHeader(http.StatusFound)
+	})
+	// GET /repos/<repo>/releases -- what --list reads. Registered alongside the
+	// /latest route: ServeMux matches the LONGEST pattern, so /releases/latest still
+	// wins over this one and the two cannot shadow each other.
+	mux.HandleFunc("/repos/"+repo+"/releases", func(w http.ResponseWriter, r *http.Request) {
+		f.hits["list"]++
+		w.Header().Set("content-type", "application/json")
+		// Newest first, as GitHub returns them.
+		fmt.Fprint(w, "[")
+		for i := len(f.order) - 1; i >= 0; i-- {
+			tag := f.order[i]
+			if i != len(f.order)-1 {
+				fmt.Fprint(w, ",")
+			}
+			name := fmt.Sprintf("cortex-portable_%s_%s_%s.tar.gz", tag, goos(), goarch())
+			fmt.Fprintf(w, `{"tag_name":%q,"published_at":"2024-03-04T05:06:07Z","draft":false,`+
+				`"prerelease":false,"assets":[{"name":%q},{"name":"checksums.txt"}]}`,
+				release.TagPrefix+tag, name)
+		}
+		// A tag that is NOT a portable release, which the real repository is full of:
+		// cortex-portable lives in a fork of rossoctl/cortex, so upstream's own tags are
+		// here too. List must drop it rather than offer something --to would refuse.
+		fmt.Fprint(w, `,{"tag_name":"v0.11.0","published_at":"2024-01-01T00:00:00Z",`+
+			`"draft":false,"prerelease":false,"assets":[]}`)
+		// And a draft, which has no downloadable assets at all.
+		fmt.Fprint(w, `,{"tag_name":"portable-v9.9.9-portable.1","published_at":null,`+
+			`"draft":true,"prerelease":false,"assets":[]}`)
+		fmt.Fprint(w, "]")
 	})
 	mux.HandleFunc("/repos/"+repo+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
 		f.hits["api"]++
@@ -80,8 +114,11 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 				http.NotFound(w, r)
 				return
 			}
-			// The age rule reads this header, so the fake must set it.
-			w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			// The age rule reads this header, so the fake must set it -- except where a
+			// test is about its ABSENCE, which is a different outcome from "too new".
+			if !f.undated[tag] {
+				w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			}
 			if r.Method == http.MethodHead {
 				w.WriteHeader(http.StatusOK)
 				return
@@ -159,15 +196,33 @@ func (f *fakeReleases) publish(t *testing.T, tag string, corrupt bool) {
 	name := fmt.Sprintf("cortex-portable_%s_%s_%s.tar.gz", tag, goos(), goarch())
 	f.sums[tag] = hexSum + "  " + name + "\n"
 	f.latest = tag
+	f.order = append(f.order, tag)
+}
+
+// publishUndated publishes a release whose checksums.txt carries no Last-Modified.
+//
+// That is not a contrived case: it is what a release serves while its assets are still
+// uploading, and what any mirror that drops the header serves forever. The rule under
+// test is that unknown is NOT read as "old enough", because that reading would turn a
+// missing header into an instant unattended install of a release minutes old.
+func (f *fakeReleases) publishUndated(t *testing.T, tag string) {
+	t.Helper()
+	f.publish(t, tag, false)
+	f.undated[tag] = true
 }
 
 func goos() string   { return osName }
 func goarch() string { return archName }
 
-// updaterCmd builds the updater once per test binary and returns a configured command.
-func updaterCmd(t *testing.T, bin, cwd string, args ...string) *exec.Cmd {
+// updateCmd returns `<bin> update <args...>` configured against the fake releases.
+//
+// `update` is a subcommand rather than a second binary: see cmd/cortex-portable/update.go
+// for why the split went away. For this suite the consequence is that bin is a real
+// cortex-portable, and the binary it REPLACES is a stamped fake in another directory --
+// so a test still proves the whole path without the test binary updating itself.
+func updateCmd(t *testing.T, bin, cwd string, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(bin, args...)
+	cmd := exec.Command(bin, append([]string{"update"}, args...)...)
 	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(),
 		"HOME="+decoyHome(t),
@@ -181,12 +236,12 @@ func updaterCmd(t *testing.T, bin, cwd string, args ...string) *exec.Cmd {
 
 var releaseBase string
 
-// TestUpdater_TwoReleases walks the sequence the real thing will: a binary at v0.10.4,
+// TestUpdate_TwoReleases walks the sequence the real thing will: a binary at v0.10.4,
 // a newer release published, --check reporting it, the update applied, and then a
 // second release on top of the first.
-func TestUpdater_TwoReleases(t *testing.T) {
+func TestUpdate_TwoReleases(t *testing.T) {
 	binDir := t.TempDir()
-	upd := build(t, "../../cmd/cortex-portable-updater", "cortex-portable-updater", binDir)
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
 
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
@@ -200,7 +255,7 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	f.publish(t, "v0.10.5-portable.1", false)
 
 	// --check must report an update and exit 10, so a script can branch on the code.
-	out, err := updaterCmd(t, upd, work, "--check").CombinedOutput()
+	out, err := updateCmd(t, bin, work, "--check").CombinedOutput()
 	code := exitCode(err)
 	if code != 10 {
 		t.Fatalf("--check exited %d, want 10 (an update is available)\n%s", code, out)
@@ -217,8 +272,8 @@ func TestUpdater_TwoReleases(t *testing.T) {
 
 	// The age rule must refuse an unattended install of a release this new... except the
 	// fake dates checksums.txt in 2006, so it is old enough. Prove the rule is wired by
-	// refusing one with no date instead: see TestUpdater_RefusesWhenPublicationIsUnknown.
-	out, err = updaterCmd(t, upd, work, "--yes").CombinedOutput()
+	// refusing one with no date instead: see TestUpdate_RefusesWhenPublicationIsUnknown.
+	out, err = updateCmd(t, bin, work, "--yes").CombinedOutput()
 	if err != nil {
 		t.Fatalf("update failed: %v\n%s", err, out)
 	}
@@ -236,7 +291,7 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	}
 
 	// Running it again is a no-op and says so.
-	out, err = updaterCmd(t, upd, work, "--yes").CombinedOutput()
+	out, err = updateCmd(t, bin, work, "--yes").CombinedOutput()
 	if err != nil {
 		t.Fatalf("a second run failed: %v\n%s", err, out)
 	}
@@ -250,7 +305,7 @@ func TestUpdater_TwoReleases(t *testing.T) {
 	// The counter increments, which is why it is mandatory: with a bare v0.10.5 as the
 	// first release, semver would sort v0.10.5-portable.2 BELOW it and a stock library
 	// would refuse this update outright.
-	out, err = updaterCmd(t, upd, work, "--yes").CombinedOutput()
+	out, err = updateCmd(t, bin, work, "--yes").CombinedOutput()
 	if err != nil {
 		t.Fatalf("the second release did not install: %v\n%s", err, out)
 	}
@@ -259,21 +314,42 @@ func TestUpdater_TwoReleases(t *testing.T) {
 			"The counter must order upward; see internal/version.\n%s", got, out)
 	}
 
-	// --- and backwards, which only --ref allows ----------------------------------
-	out, err = updaterCmd(t, upd, work, "--yes", "--ref", "v0.10.5-portable.1").CombinedOutput()
+	// --- and backwards, which only --to allows -----------------------------------
+	out, err = updateCmd(t, bin, work, "--yes", "--to", "v0.10.5-portable.1").CombinedOutput()
 	if err != nil {
-		t.Fatalf("--ref to an older release failed: %v\n%s", err, out)
+		t.Fatalf("--to an older release failed: %v\n%s", err, out)
 	}
 	if got := versionOf(t, target); got != "v0.10.5-portable.1" {
-		t.Errorf("--ref v0.10.5 left the binary at %q", got)
+		t.Errorf("--to v0.10.5-portable.1 left the binary at %q", got)
+	}
+
+	// --ref is the spelling the separate updater used, kept as a synonym so that a
+	// command somebody has in shell history or a script still works. Proven, not
+	// assumed: a synonym nobody exercises is a synonym that quietly stops working.
+	out, err = updateCmd(t, bin, work, "--yes", "--ref", "v0.10.5-portable.2").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--ref, the old spelling of --to, failed: %v\n%s", err, out)
+	}
+	if got := versionOf(t, target); got != "v0.10.5-portable.2" {
+		t.Errorf("--ref v0.10.5-portable.2 left the binary at %q", got)
+	}
+
+	// Both at once is a contradiction and must be refused rather than resolved: picking
+	// one would make the other look as though it had been honoured.
+	out, err = updateCmd(t, bin, work, "--yes", "--to", "v0.10.5-portable.1", "--latest").CombinedOutput()
+	if exitCode(err) != 2 {
+		t.Errorf("--to with --latest exited %d, want 2 (a usage error)\n%s", exitCode(err), out)
+	}
+	if !strings.Contains(string(out), "contradict") {
+		t.Errorf("the refusal does not say the two flags contradict each other:\n%s", out)
 	}
 }
 
-// TestUpdater_RefusesACorruptDownload. The checksum is the only thing standing between
+// TestUpdate_RefusesACorruptDownload. The checksum is the only thing standing between
 // a tampered or truncated download and your PATH.
-func TestUpdater_RefusesACorruptDownload(t *testing.T) {
+func TestUpdate_RefusesACorruptDownload(t *testing.T) {
 	binDir := t.TempDir()
-	upd := build(t, "../../cmd/cortex-portable-updater", "cortex-portable-updater", binDir)
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
 	f.publish(t, "v0.10.9-portable.1", true) // checksums.txt lists the wrong hash
@@ -282,7 +358,7 @@ func TestUpdater_RefusesACorruptDownload(t *testing.T) {
 	target := filepath.Join(work, "cortex-portable")
 	installFake(t, target, "v0.10.4-portable.1")
 
-	out, err := updaterCmd(t, upd, work, "--yes").CombinedOutput()
+	out, err := updateCmd(t, bin, work, "--yes").CombinedOutput()
 	if err == nil {
 		t.Fatalf("the updater accepted a download whose checksum did not match:\n%s", out)
 	}
@@ -298,19 +374,19 @@ func TestUpdater_RefusesACorruptDownload(t *testing.T) {
 	}
 }
 
-// TestUpdater_UsesTheRedirectNotTheAPI. The redirect is tried first on purpose: the API
+// TestUpdate_UsesTheRedirectNotTheAPI. The redirect is tried first on purpose: the API
 // allows 60 unauthenticated requests an hour per IP, shared behind a NAT, and exhausting
 // it is what broke cortex's documented one-liner install.
-func TestUpdater_UsesTheRedirectNotTheAPI(t *testing.T) {
+func TestUpdate_UsesTheRedirectNotTheAPI(t *testing.T) {
 	binDir := t.TempDir()
-	upd := build(t, "../../cmd/cortex-portable-updater", "cortex-portable-updater", binDir)
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
 	f.publish(t, "v0.10.6-portable.1", false)
 
 	work := t.TempDir()
 	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.4-portable.1")
-	if out, err := updaterCmd(t, upd, work, "--check").CombinedOutput(); exitCode(err) != 10 {
+	if out, err := updateCmd(t, bin, work, "--check").CombinedOutput(); exitCode(err) != 10 {
 		t.Fatalf("--check exited %d:\n%s", exitCode(err), out)
 	}
 	if f.hits["redirect"] == 0 {
@@ -430,5 +506,191 @@ func TestFakeServerRedirectsAssets(t *testing.T) {
 	}
 	if f.hits["asset"] == 0 {
 		t.Error("the redirect was never followed")
+	}
+}
+
+// TestUpdate_RefusesWhenPublicationIsUnknown.
+//
+// This test is named in a comment in TestUpdate_TwoReleases and did not exist: the
+// comment explained that the fixture dates its releases in 2006, so the age rule is
+// satisfied rather than exercised there, and pointed at a test for the absence case
+// that was never written. It is written now.
+//
+// The rule: a release whose checksums.txt carries no Last-Modified has an UNKNOWN age,
+// and unknown is not "old enough". Reading it as old enough would turn a missing header
+// -- which is what a release serves while its assets are still uploading -- into an
+// instant unattended install of a release minutes old.
+func TestUpdate_RefusesWhenPublicationIsUnknown(t *testing.T) {
+	binDir := t.TempDir()
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
+	f := newFakeReleases(t)
+	releaseBase = f.srv.URL
+	f.publishUndated(t, "v0.10.8-portable.1")
+
+	work := t.TempDir()
+	target := filepath.Join(work, "cortex-portable")
+	installFake(t, target, "v0.10.4-portable.1")
+
+	// --yes is what makes this run UNATTENDED, which is the only case the age rule
+	// governs: a person reading a plan that prints the release's age is not a machine
+	// taking a release nobody has had time to withdraw.
+	out, err := updateCmd(t, bin, work, "--yes").CombinedOutput()
+	if exitCode(err) != 1 {
+		t.Fatalf("an unattended update of an undated release exited %d, want 1\n%s", exitCode(err), out)
+	}
+	if !strings.Contains(string(out), "does not say when it was published") {
+		t.Errorf("the refusal does not name the reason:\n%s", out)
+	}
+	if got := versionOf(t, target); got != "v0.10.4-portable.1" {
+		t.Errorf("the binary was replaced despite the refusal: %q", got)
+	}
+
+	// --min-age 0 is the documented way through, and the refusal names it. A suggested
+	// command that does not work is worse than no suggestion, so it is run here.
+	out, err = updateCmd(t, bin, work, "--yes", "--min-age", "0").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--min-age 0, which the refusal above tells the user to pass, failed: %v\n%s", err, out)
+	}
+	if got := versionOf(t, target); got != "v0.10.8-portable.1" {
+		t.Errorf("--min-age 0 did not install the release: the binary reports %q", got)
+	}
+}
+
+// TestUpdate_ListsOnlyPortableReleases.
+//
+// --list is the one thing here that needs GitHub's API rather than a plain download,
+// because /releases/latest's redirect names exactly one tag and there is no redirect
+// that names all of them. What it must not do is offer something `--to` would refuse:
+// cortex-portable lives in a directory inside a FORK of rossoctl/cortex, so upstream's
+// own tags are in the same repository, and drafts have no downloadable assets at all.
+func TestUpdate_ListsOnlyPortableReleases(t *testing.T) {
+	binDir := t.TempDir()
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
+	f := newFakeReleases(t)
+	releaseBase = f.srv.URL
+	f.publish(t, "v0.10.5-portable.1", false)
+	f.publish(t, "v0.10.5-portable.2", false)
+
+	work := t.TempDir()
+	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.5-portable.1")
+
+	out, err := updateCmd(t, bin, work, "--list").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--list failed: %v\n%s", err, out)
+	}
+	got := string(out)
+	for _, want := range []string{"v0.10.5-portable.1", "v0.10.5-portable.2", "2024-03-04"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("--list does not show %q:\n%s", want, got)
+		}
+	}
+	// Upstream's own tag, which this cannot install.
+	if strings.Contains(got, "v0.11.0") {
+		t.Errorf("--list offers v0.11.0, which is an upstream cortex tag and not a portable "+
+			"release; --to would refuse it:\n%s", got)
+	}
+	// The draft, which has no assets.
+	if strings.Contains(got, "v9.9.9") {
+		t.Errorf("--list offers a draft release, which has nothing to download:\n%s", got)
+	}
+	// Newest first, as the API returns them and as a reader expects.
+	if i, j := strings.Index(got, "portable.2"), strings.Index(got, "portable.1"); i > j {
+		t.Errorf("--list puts portable.2 after portable.1; it must be newest first:\n%s", got)
+	}
+
+	// Read-only, and that is a promise worth holding structurally: --list with a flag
+	// that only describes a change has asked for two different things.
+	out, err = updateCmd(t, bin, work, "--list", "--yes").CombinedOutput()
+	if exitCode(err) != 2 {
+		t.Errorf("--list --yes exited %d, want 2: --list changes nothing, so --yes has nothing "+
+			"to approve\n%s", exitCode(err), out)
+	}
+}
+
+// TestUpdate_PrunesKeptBinaries covers the cleanup that replaced --prune-old.
+//
+// Three names are kept by three different things -- `run` replacing itself in place,
+// `update --keep-backup`, and the separate updater's own --self-update -- and the last
+// of those no longer exists but its files are still on the machines that used it. A
+// cleanup command that ignores the files left by the version it replaced is not a
+// cleanup, so all three are matched.
+func TestUpdate_PrunesKeptBinaries(t *testing.T) {
+	binDir := t.TempDir()
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
+	work := t.TempDir()
+	target := filepath.Join(work, "cortex-portable")
+	installFake(t, target, "v0.10.4-portable.1")
+
+	kept := []string{
+		target + "-old",                    // run, replacing itself
+		target + ".old",                    // update --keep-backup
+		target + "-old-v0.10.4-portable.1", // the separate updater's --self-update
+	}
+	for _, k := range kept {
+		if err := os.WriteFile(k, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A neighbour that must survive: this deletes by exact name and by one glob, not by
+	// "anything that looks old".
+	bystander := filepath.Join(work, "cortex-portable-notes.old.txt")
+	if err := os.WriteFile(bystander, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := updateCmd(t, bin, work, "--prune-old").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--prune-old failed: %v\n%s", err, out)
+	}
+	for _, k := range kept {
+		if _, serr := os.Stat(k); serr == nil {
+			t.Errorf("--prune-old left %s behind", filepath.Base(k))
+		}
+		if !strings.Contains(string(out), filepath.Base(k)) {
+			t.Errorf("--prune-old did not report removing %s:\n%s", filepath.Base(k), out)
+		}
+	}
+	if _, serr := os.Stat(bystander); serr != nil {
+		t.Errorf("--prune-old deleted %s, which it does not own", filepath.Base(bystander))
+	}
+	if _, serr := os.Stat(target); serr != nil {
+		t.Error("--prune-old deleted the binary itself")
+	}
+	// Idempotent, and says so rather than failing.
+	out, err = updateCmd(t, bin, work, "--prune-old").CombinedOutput()
+	if err != nil {
+		t.Fatalf("a second --prune-old failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "no kept copies") {
+		t.Errorf("a second --prune-old does not say there was nothing to do:\n%s", out)
+	}
+}
+
+// TestUpdate_SelfUpdateIsAnsweredNotRejected.
+//
+// --self-update was a flag on the separate binary, and the people most likely to type it
+// are the ones who used that binary. "unknown flag" is true and useless: their question
+// no longer has a subject, because updating cortex-portable IS updating the updater now.
+// Saying that is the difference between a dead end and an answer.
+func TestUpdate_SelfUpdateIsAnsweredNotRejected(t *testing.T) {
+	binDir := t.TempDir()
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
+	work := t.TempDir()
+	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.4-portable.1")
+
+	out, err := updateCmd(t, bin, work, "--self-update", "--yes").CombinedOutput()
+	if exitCode(err) != 2 {
+		t.Fatalf("--self-update exited %d, want 2\n%s", exitCode(err), out)
+	}
+	got := string(out)
+	// Not the generic suggestion, and not a lie: it must say the flag is gone AND that
+	// nothing is missing.
+	for _, want := range []string{"no --self-update", "nothing is missing", "update"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the answer to --self-update does not contain %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "did you mean") {
+		t.Errorf("--self-update got a spelling suggestion rather than an explanation:\n%s", got)
 	}
 }

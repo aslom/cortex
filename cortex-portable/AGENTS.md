@@ -49,10 +49,26 @@ Break any of these and the project loses the thing that makes it worth having.
    `cost_ledger.dir`, `session.archive.dir`, `memory.limit_mb`. A test loads the
    generated config and asserts every derived path is inside.
 
-3. **`env`, `exec` and `export` write nothing, anywhere.** Held by three checks, not by
-   intent: `internal/clientenv` does not import `internal/live`, `internal/view` or
-   `internal/childca` (`go list -deps`), its source is scanned for 18 write calls with an
-   **empty** allowlist, and a test fingerprints a decoy `$HOME` across a real `exec`.
+3. **`env`, `exec` and `export` write nothing, anywhere.** Held by three kinds of check,
+   not by intent: `internal/clientenv` must not import **any** of the six packages that
+   write (`go list -deps`), its source is scanned for 18 write calls with an **empty**
+   allowlist, and a test fingerprints a decoy `$HOME` across a real `exec`.
+
+   The six, each with its own named rule in `internal/guard`, because a list in a comment
+   drifts and a failing test does not:
+
+   | Package | What it writes |
+   |---|---|
+   | `internal/live` | the approved directory — config, trust files, descriptor, pid |
+   | `internal/view` | the viewer's prefs, and the yank key's dump under `$HOME` |
+   | `internal/nonoconf` | sample profiles, into the current directory |
+   | `internal/childca` | a temp CA file for a child's lifetime |
+   | `internal/release` | a staging directory, from the network |
+   | `internal/updater` | **a binary**, wherever you keep it |
+
+   The last two arrived with the merge in §7 of the design: while updating was a separate
+   binary the Go toolchain gave this for free, and one binary gives that up. Do not add a
+   seventh without adding its rule.
 
    `internal/childca` is the subtle one. `exec` needs the CA as a *file*, because every
    trust mechanism takes a path and none takes bytes, and in a sandbox that cannot read
@@ -110,8 +126,9 @@ list to read before changing anything nearby.
 ## Layout, and why the boundaries exist
 
 ```
-cmd/cortex-portable/     the seven subcommands, flag parsing, exit codes, and help.go
-cmd/cortex-portable-updater/  replacing a RUNNING instance, which `run` cannot
+cmd/cortex-portable/     every subcommand (the list is help.go's subHelpOrder), flag
+                         parsing, exit codes, and help.go's one flag table.
+                         THE ONLY main package -- a guard test says so
 internal/livenames/      names, five pinned ports, the descriptor, the pid file.
                          Stdlib only
 internal/embedca/        the embedded CA + an in-memory tlsbridge.CASource
@@ -121,8 +138,11 @@ internal/live/           THE WRITER: dir checks, approval, config, trust files,
 internal/clientenv/      WRITES NOTHING: discovery, identity checks, env, exec, export
 internal/childca/        a temp CA file for a child's lifetime. WRITES, from cmd only
 internal/view/           THE VIEWER: agentop's TUI. Writes, and says so
-internal/release/        resolving, downloading and verifying a published release
-internal/updater/        identifying a running instance and swapping a binary
+internal/release/        resolving, downloading and verifying a published release,
+                         and listing what exists. WRITES (a staging dir)
+internal/updater/        identifying a running instance and swapping a binary.
+                         WRITES, outside the approved directory -- the widest
+                         write here, and the reason `update` prints a plan
 internal/version/        the version scheme and its ordering
 internal/cliflags/       an unknown flag turned into a useful message
 internal/stats/          opt-in anonymous counters. Nothing imports it yet
@@ -133,9 +153,9 @@ test/e2e/                a simulated LLM with its own CA, and the suite
 ```
 
 The package split **is** the guarantee. `internal/clientenv` may import
-`internal/livenames` (names and reads) and must never import `internal/live`,
-`internal/view` or `internal/childca`. If the client half needs something from a writer,
-let the **command** call both rather than letting one import the other.
+`internal/livenames` (names and reads) and must never import any of the six writers in
+rule 3. If the client half needs something from a writer, let the **command** call both
+rather than letting one import the other.
 
 ## `run` can replace its own binary, which changes what you are testing
 
@@ -155,8 +175,16 @@ shell keeps waiting on the same job. Two orderings in there are load-bearing:
 
 The check sits between setup and serve, which is why it can `exec` at all: nothing is
 bound yet, so there is nothing to unwind. Replacing a **serving** instance is a different
-problem — it holds five pinned ports — and that is still the separate updater binary's
-job, with `--restart` and the pid file.
+problem — it holds five pinned ports — and that is `update --restart`'s job, run from
+another shell, with the pid file.
+
+**`update` is the same code, reached deliberately.** It was a second binary,
+`cmd/cortex-portable-updater`, until v0.10.4-portable.5; the merge rationale is design.md
+§7.2 and the short version is that a second executable meant a second version to keep
+current, which was stale exactly once and needed the broken binary to fix itself. Both
+paths share `internal/release` and `internal/updater`, so there is one implementation of
+every decision and two ways in. If you are tempted to add a second main package, read
+`TestThereIsExactlyOneCommandBinary` first — that is where the argument has to go.
 
 Known wart, named rather than fixed: **`--yes` answers two different questions** (approve
 this directory / approve replacing the binary). Splitting them is the obvious fix. It

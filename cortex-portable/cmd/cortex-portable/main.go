@@ -187,6 +187,8 @@ func run(args []string) int {
 		return cmdObserve(args)
 	case "nono":
 		return cmdNono(args)
+	case "update":
+		return cmdUpdate(args)
 	case "rm", "remove":
 		return cmdRm(args)
 	case "version", "--version", "-V", "-v":
@@ -262,6 +264,8 @@ func cmdRun(args []string) int {
 			opt.BridgePorts = append(opt.BridgePorts, n)
 		case a == "--no-update-check":
 			opt.NoUpdateCheck = true
+		case a == "--update-check":
+			opt.ForceUpdateCheck = true
 		case a == "-h" || a == "--help":
 			printSubHelp(os.Stdout, "run")
 			return 0
@@ -269,12 +273,23 @@ func cmdRun(args []string) int {
 			return flagErr("run", a, cmdFlags["run"])
 		}
 	}
-	// Recorded in the descriptor so an updater's --restart reproduces this server
+	// Two spellings of opposite intentions. Refusing beats picking one, because either
+	// choice would make the other flag look as though it had been honoured.
+	if opt.NoUpdateCheck && opt.ForceUpdateCheck {
+		return usageErr("--update-check and --no-update-check contradict each other. One asks for " +
+			"the\n  check now, the other turns it off. Pass one.")
+	}
+	// Recorded in the descriptor so `update --restart` reproduces this server
 	// rather than a default one. --yes is not among them: approval is not a property
 	// of the instance, and a restart by a tool is unattended by definition.
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--yes" || a == "-y":
+		// --update-check is deliberately NOT recorded. It says "look now, this once";
+		// recording it would make every restart force a check, including the restart
+		// that an accepted update performs -- which is the one run guaranteed to find
+		// itself current.
+		case a == "--update-check":
 		case a == "--no-update-check":
 			opt.LaunchArgs = append(opt.LaunchArgs, a)
 		case a == "--dir" || a == "--upstream-ca" || a == "--bridge-port":
@@ -319,9 +334,9 @@ func cmdRun(args []string) int {
 	//   - before serve, because serve binds five ports and blocks. Replacing the binary
 	//     under a running server and restarting it would mean stopping listeners,
 	//     draining sessions and racing the ports on the way back up -- all of which
-	//     cortex-portable-updater --restart already does, with a PID file, for the case
-	//     where somebody ELSE is the running server. Doing the update before anything is
-	//     bound makes the restart a plain exec with nothing to unwind.
+	//     `update --restart` already does, from another shell, with the pid file, for
+	//     the case where somebody ELSE is the running server. Doing the update before
+	//     anything is bound makes the restart a plain exec with nothing to unwind.
 	if restart, rerr := live.MaybeOffer(dir, opt, os.Stdout, os.Stdin); rerr != nil {
 		return fail(rerr)
 	} else if restart != nil {
@@ -446,7 +461,11 @@ func cmdCA(args []string) int {
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			fmt.Print(usageText())
+			// printSubHelp, not usageText: `ca --help` printed the whole 85-line overview
+			// while `help ca` printed ten focused lines, so the two spellings of one
+			// question gave different answers -- the same disagreement that made
+			// `rm --help` answer "unknown flag --help".
+			printSubHelp(os.Stdout, "ca")
 			return 0
 		default:
 			return flagErr("ca", a, cmdFlags["ca"])
@@ -612,7 +631,7 @@ func cmdObserve(args []string) int {
 		case a == "--no-save-prefs":
 			opt.SavePrefs = false
 		case a == "-h" || a == "--help":
-			fmt.Print(usageText())
+			printSubHelp(os.Stdout, "observe")
 			return 0
 		default:
 			return flagErr("observe", a, cmdFlags["observe"])

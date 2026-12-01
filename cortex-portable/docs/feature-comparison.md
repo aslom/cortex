@@ -47,9 +47,11 @@ JSON, per-agent additions, server discovery with an identity check, `export`, an
 
 **The viewer:** `agentop observe` — agentop's own TUI, embedded.
 
-**The updater:** `cortex-portable-updater` — resolve, verify, replace, restart, and
-`--self-update`. Proven against real GitHub releases, with a release workflow that
-publishes four platforms and refuses to ship if any existing upstream file is modified.
+**Updating:** `cortex-portable update` — resolve, verify, replace, roll back, restart,
+list the published releases, and install any one of them by name. Plus a daily check
+inside `run` that offers an update and never installs one unattended. Proven against real
+GitHub releases, with a release workflow that publishes four platforms and refuses to ship
+if any existing upstream file is modified.
 
 And the directory itself is portable: copy or move it and its config is rewritten to
 match.

@@ -718,14 +718,21 @@ things — a server, a client, and a viewer — and a verb says which one you ar
     env                      the variables, for eval or as JSON
     exec -- CMD              one child through the proxy
     export                   the archive as content-free records, to stdout
+    ca                       the embedded bridge CA, to stdout
     agentop observe          agentop's viewer, built in (also: observe)
+    nono                     sample nono sandbox profiles for both halves
+    update                   replace this binary with a published release (§7)
     rm                       delete the directory
     version                  this build, and the upstream Cortex it carries
 
-The three roles matter beyond tidiness: `run` writes inside one approved directory,
-`env`/`exec`/`export` write nothing at all, and the viewer writes only what §6.7.5
-describes. Each is a separate package, and the boundaries between them are asserted by
-tests rather than observed by convention (§3.1).
+The roles matter beyond tidiness, and they are what the write contract is written
+against: `run` writes inside one approved directory, `env`/`exec`/`export`/`ca` write
+nothing at all anywhere, the viewer writes only what §6.7.5 describes, and `nono` and
+`update` write **outside** the approved directory — the sample profiles where you asked
+for them, the binary where you keep it. Those last two are the only commands here that
+do, and each prints every path before it touches one. Each role is a separate package,
+and the boundaries between them are asserted by tests rather than observed by convention
+(§3.1).
 
 ### 6.1 `run` — the server
 
@@ -872,7 +879,7 @@ of work), and **not applicable** (the command's whole subject does not exist her
 | `script <action>` | install the shipped script plugins | **blocked upstream** — `SlotDir` hard-codes `~/.cortex/plugins` as the root and rejects absolute paths, so there is nowhere inside a disposable directory to put one |
 | `setup` | install or repair Cortex | **not applicable** — `run` is the whole of setup, and it asks first |
 | `uninstall` | remove Cortex | **not applicable** — `rm` removes the one directory; there is nothing else |
-| `update` | install the newest release | **not applicable** — replace the binary. An update check would have to write a cache somewhere, which is the opposite of the point |
+| `update` | install the newest release | **built, and it is this binary's own `update`** (§7). This row used to say "not applicable: an update check would have to write a cache somewhere, which is the opposite of the point". The cache turned out to be one line in the directory `run` already owns — `last-time-update-check` — so the objection was to a cost that was never paid. What `agentop update` does and this does not is manage an *installed* Cortex |
 | `service <action>` | run Cortex as a service | **not applicable** — it runs in the foreground and stops with Ctrl-C. A service that outlives your shell is an installation |
 | `experimental` | deprecated alias for `observe` | **not applicable** |
 
@@ -1022,7 +1029,7 @@ non-dash first argument as a command — and reached `run`, which rejected it as
 flag. The `version` subcommand worked and the flag did not, so the spelling most people
 try first was the broken one. Then `-V` was missing while `-v` worked.
 
-All four spellings now answer, in both binaries:
+All four spellings now answer:
 
 | | |
 |---|---|
@@ -1040,10 +1047,11 @@ Accepting both does spend `-v`, so verbosity, if ever wanted, gets `--verbose` w
 short form, which is what coreutils does anyway. The trade is deliberate: a version query
 that fails is a worse outcome than a long-only verbose flag.
 
-Both binaries must answer the same spellings, and that is not cosmetic: `release.Executable`
-verifies a download by running `<binary> version`, and an updater that knew only
-`--version` failed that check, reported itself unrunnable, and blocked `--self-update`
-entirely (§7.6).
+Answering every spelling is not cosmetic: `release.Executable` verifies a download by
+running `<binary> version`, and a release that knew only `--version` failed that check,
+reported itself unrunnable, and blocked updating entirely (§7.6). That is also why the
+check still tries `--version` as a fallback — `update --to` can be pointed at one of
+those older releases.
 
 **Help.** `--help`, `-h` and `help` all printed the same 85 lines — every command, every
 flag, the port table, the session API, the CA warning, the `PATH` note. That is a
@@ -1108,16 +1116,19 @@ A `--session` naming nothing answers HTTP 400 rather than an empty 200, and a ba
 `HTTP 400` left the user guessing which of three flags was at fault. It now says which to
 check and how to list the real session ids.
 
-## 7. Updating: how cortex does it, and `cortex-portable-updater`
+## 7. Updating: how cortex does it, and `cortex-portable update`
 
-**Status: designed, not built.**
+**Status: built.** Two ways in, one implementation: a daily check inside `run` (§7.1.1)
+and an `update` subcommand for everything deliberate (§7.3). Both go through
+`internal/release` (resolve, download, verify) and `internal/updater` (identify, swap,
+restart), so there is exactly one copy of each decision below.
 
 ### 7.1 How the cortex installer and its auto-update work
 
 Summarised from `scripts/install.sh` (1,447 lines), `cmd/cortex/update_trigger.go`,
 `cmd/agentop/cmd_update.go` and `docs/laptop-service.md`. Worth reading closely, because
-most of its decisions were paid for, and an updater that ignores them will rediscover the
-same failures.
+most of its decisions were paid for, and an update path that ignores them will rediscover
+the same failures.
 
 **Resolving "latest" uses TWO sources, in order, and that is not redundancy.**
 `github.com/<repo>/releases/latest` is fetched **without** `-L`: the redirect *target*
@@ -1172,7 +1183,7 @@ official release **at most once a day** and offers to install it.
 | | |
 |---|---|
 | **24 hours** | how often to LOOK. Recorded in `<dir>/last-time-update-check` |
-| **6 hours** | how old a RELEASE must be before it is offered, so nothing takes one in the window where it might still be withdrawn. Same number and same reason as the updater's `--min-age` and cortex's own `update.wait` |
+| **6 hours** | how old a RELEASE must be before it is offered, so nothing takes one in the window where it might still be withdrawn. Same number and same reason as `update --min-age` and cortex's own `update.wait` |
 
 A release younger than six hours is not offered and the stamp is still written: it will be
 offered at the next day's check, by which time it has aged past the window.
@@ -1209,8 +1220,9 @@ the way the directory is — a printed plan and an explicit yes — plus two har
 
 **`-old`, not `.old`.** This copy is meant to be seen and run: a user whose new version
 misbehaves needs the old one obviously present and obviously executable, and a dotted
-suffix reads as debris. (The updater keeps `<target>.old` for the opposite reason — it
-deletes that copy once the new binary answers, so it *is* debris by design.)
+suffix reads as debris. (`update` keeps `<target>.old` for the opposite reason — it
+deletes that copy once the new binary answers, so it *is* debris by design. §7.5 has both
+names in one table.)
 
 **Where it sits, and why that is the whole design.** Between setup and serve:
 
@@ -1218,8 +1230,8 @@ deletes that copy once the new binary answers, so it *is* debris by design.)
   directory must exist and be ours;
 - *before* serve, because serve binds five ports and blocks. Replacing the binary under a
   running server would mean stopping listeners, draining sessions and racing the pinned
-  ports on the way back up — which is precisely what `cortex-portable-updater --restart`
-  already does, with a PID file, for the case where somebody *else* is the running server.
+  ports on the way back up — which is precisely what `update --restart` already does,
+  from another shell, with the PID file, for the case where somebody *else* is serving.
   Doing it before anything is bound makes the restart a plain `exec` with nothing to unwind.
 
 **The restart is `syscall.Exec`, not a child process.** It replaces the process image, so
@@ -1255,17 +1267,21 @@ reusing it, which is also the realistic shape, since a daily check by definition
 to a directory that already exists. Splitting the two approvals is the obvious fix and is
 not done here.
 
-### 7.2 Why a separate updater binary STILL exists
+### 7.2 Why updating is a subcommand, and not a second binary
 
-A portable binary needs no updater: you download a new one and run it. The updater exists
-for when that is tedious — a repeated or unattended workflow — and it is **optional**,
-which keeps the "one binary" claim intact for anybody who does not want it.
+A portable binary needs no update command at all: you download a new one and run it. Updating
+exists for when that is tedious — a repeated or unattended workflow — and it stays
+**optional**, which keeps the "one binary" claim intact for anybody who ignores it.
 
-**This section used to argue that updating in-process was the wrong shape.** The common
-case now does exactly that (§7.1.1), so here is what the argument got right and what it
-got wrong — it is a better record than a quietly deleted paragraph.
+**This section has now argued three different things, and the record of the changes is
+more useful than the current answer alone.** It first argued that updating in-process was
+the wrong shape; then that a separate binary was still needed for the cases the daily
+check deliberately skips; and now that one binary with an `update` subcommand is right.
+Each revision was forced by something that happened, so each is written down.
 
-The two objections were:
+#### What the original objections were, and how they held up
+
+The two objections to updating from inside cortex-portable were:
 
 1. **A serving process cannot replace-and-restart itself without a gap.** It holds the five
    ports, so it must stop listening before the new one can bind — and once it has exited it
@@ -1277,47 +1293,97 @@ Objection 1 was **correct and still is**, and it is the reason §7.1.1 puts the 
 missed is that a start is not a serving process yet: at that point nothing is bound, so
 there is no gap to cover and no listeners to unwind. The restart becomes a plain `exec`.
 Replacing the binary of an *already serving* instance — the case the objection actually
-describes — is still the updater's job, with `--restart` and a PID file.
+describes — is still `update --restart`'s job, from another shell, with the PID file.
 
-Objection 2 was **the weaker one**, and `--no-update-check` plus "the install needs its own
-yes" is a cheaper answer than a second binary. What survives of it is honesty about scope:
-the daily check does fetch over the network and does replace a file outside the directory,
-and §7.1.1 says so where the behaviour is described.
+Objection 2 was **the weaker one**, and `--no-update-check` plus "the install needs its
+own yes" is a cheaper answer than a second binary. What survives of it is honesty about
+scope: the check does fetch over the network and does replace a file outside the
+directory, and §7.1.1 says so where the behaviour is described.
 
-So the updater is now for what the daily check deliberately does not do:
+#### Why a separate BINARY did not follow from objection 1
 
-| | |
+Objection 1 is about which **process** holds the sequence, and a separate binary was the
+wrong conclusion drawn from a correct premise. `cortex-portable update --restart` runs in
+its own process, started from its own shell, exactly as a separate executable did. That it
+is built from the same source changes nothing about who holds the sequence or who can
+report which step broke. The one mechanical fact it depends on — that renaming a running
+binary's file is fine on Unix, because the process keeps its open inode (§7.5) — was
+already true of the separate binary and is what made *it* work too.
+
+So the split bought nothing, and it cost five things. Measured, not supposed:
+
+| Cost | What it was |
 |---|---|
-| `--restart` | replace and restart an instance that is **already serving**, via its PID file |
-| `--target PATH` | update a binary somewhere else entirely |
-| `--ref TAG` | an older release — the one way to move backwards |
-| `--self-update` | update the updater itself |
-| unattended | `--latest --yes` in CI, which `run` refuses to do to its own binary |
+| A second version to keep current | Which is a second thing that can be **stale**, and it was: the updater shipped in `v0.10.4-portable.1` could not resolve a release, so fixing it required the broken binary to update itself |
+| `--self-update` | About eighty lines and a flag that existed *only* because there were two binaries, with its own weaker verification story — a server proves itself by answering `/healthz`, an updater could only be asked its version, which a broken build answers correctly |
+| `--prune-old` | Needed because `--self-update` kept `-old-<version>` copies it could not safely delete |
+| Two answers to one question | `--check` had to report on **both** binaries, because somebody asking "is anything out of date" means both. Having to know to ask twice is exactly how a stale updater survives for months |
+| A second name to discover | `cortex-portable update` is the command somebody guesses. A second executable is something they have to be told, and the tarball carried it whether or not they ever looked |
 
-**Its contract differs, and this says so rather than implying the inherited one:** the
-updater writes *outside* any portable directory — that is its purpose — so §5's guarantee
-does not cover it. It writes exactly two things: the binary it was pointed at, and a
-staging directory it deletes.
+Against that, merging costs one thing, and it is the thing §7.1.1 had already spent: a
+network path and a write outside the approved directory now live in the same binary that
+makes the §5 guarantee. That was true the moment `run` gained a daily check. What the
+merge changes is that the whole of it is in one place a reader can see, rather than split
+across a boundary that implied a separation the code no longer had.
+
+#### What holds the boundary now that the toolchain does not
+
+While updating was a separate program, no import graph could connect it to the half of
+this binary that promises to write nothing — different binaries, nothing to prove. One
+binary gives that up, so it is replaced by a test:
+`internal/guard.TestTheUpdatePathIsUnreachableFromTheClientPath` asserts that
+`internal/clientenv` cannot reach `internal/release` or `internal/updater` through any
+import path. Neither existing rule would have caught it: the other import-graph rules name
+packages by hand, and the AST audit reads only `clientenv`'s own files, so a call to
+`updater.Replace` contains no `os.Rename` of its own and would have passed while the
+guarantee quietly died. That is the same gap `internal/childca` opened, closed the same
+way. A companion rule, `TestThereIsExactlyOneCommandBinary`, is where the argument for
+ever adding a second one has to be written down.
+
+**The contract still differs from the rest of the binary, and this says so rather than
+implying the inherited one:** `update` writes *outside* any portable directory — that is
+its purpose — so §5's guarantee does not cover it. It writes exactly two things: the
+binary it was pointed at, and a staging directory it deletes. It is handled the way the
+directory itself is: a printed plan, and an explicit yes.
 
 ### 7.3 Surface
 
 ```sh
-cortex-portable-updater                      # update ./cortex-portable in place
-cortex-portable-updater --latest --yes       # the newest official release, unattended
-cortex-portable-updater --restart            # ...and restart it where it was running
-cortex-portable-updater --check              # report only; change nothing
-cortex-portable-updater --ref v0.2.0         # a specific release, including an older one
-cortex-portable-updater --target ~/bin/cortex-portable --yes
+cortex-portable update                       # the newest release, with a plan and a question
+cortex-portable update --latest --yes        # the newest official release, unattended
+cortex-portable update --restart            # ...and restart it where it was running
+cortex-portable update --check              # report only; change nothing
+cortex-portable update --list               # every published release, newest first
+cortex-portable update --to v0.10.4-portable.2    # a specific one, including older
+cortex-portable update --target ~/bin/cortex-portable --yes
 ```
 
 | Flag | |
 |---|---|
 | `--target PATH` | the binary to replace. Default `./cortex-portable`, then the one on `PATH` if the working directory has none |
 | `--check` | resolve, compare, print, exit. **0** when current, **10** when an update is available, so a script branches on the code rather than parsing text |
-| `--latest` | the newest official release, whatever is installed now. Takes no value, which is the point — see §7.3.1. Keeps the age wait, unlike `--ref` |
-| `--ref TAG` | install this release. The one way to move **backwards**, and it skips the age wait |
+| `--list` | every published release, newest first, with its date and whether it has a build for this platform. Changes nothing |
+| `--latest` | the newest official release, whatever is installed now. Takes no value, which is the point — see §7.3.1. Keeps the age wait, unlike `--to` |
+| `--to VERSION` | install this release. The one way to move **backwards**, and it skips the age wait. `--ref` is accepted as its older spelling |
 | `--restart` | after replacing, stop a running instance and start the new binary in the same directory (§7.4) |
-| `--yes` | do not ask. The listing still prints, as everywhere in this project |
+| `--min-age D` | how old a release must be before an **unattended** install takes it. Default 6h, matching cortex's own `update.wait`; `0` disables it |
+| `--keep-backup` | leave `<target>.old` in place after a successful update |
+| `--prune-old` | delete the kept copies of previous binaries — `<target>-old`, `<target>.old` — and exit |
+| `--yes` | do not ask. The plan still prints, as everywhere in this project |
+
+**`--list` is the one thing here that needs GitHub's API**, and that asymmetry is
+deliberate. `--check` and a plain `update` read the newest tag off the `Location` header of
+`/releases/latest` *without following it*, specifically to stay off an API that allows 60
+unauthenticated requests an hour **per IP, shared behind one NAT** — exhausting it is what
+broke cortex's documented one-liner install. There is no equivalent trick for a list: the
+redirect names exactly one tag and the page behind it is HTML to scrape. So `--list` uses
+the API, nothing calls it automatically, and when the API refuses it says so and names the
+web page and `--to`, because every version it would have shown can be read off that page
+and typed in. A convenience that fails must not become a dead end.
+
+It also filters what it shows to what `--to` can actually install. Upstream cortex's own
+tags live in the same repository — cortex-portable is a directory inside a fork, which is
+what lets it add no file outside itself — and drafts have no downloadable assets at all.
 | `--min-age D` | override the 6-hour wait; `0` disables it |
 | `--keep-backup` | leave `<target>.old` in place instead of deleting it after a successful start |
 | `--version`, `-V`, `-v`, `version` | all four, for the reason in §6.8 |
@@ -1449,7 +1515,7 @@ resolve latest -> compare -> download+verify into a stage -> ask
 
 Nothing is stopped until the replacement is downloaded and verified, so a failed download
 costs nothing. The old binary survives as `target.old` until the new one has answered
-`/healthz`, so a version that cannot start is one `mv` from recovered — and the updater
+`/healthz`, so a version that cannot start is one `mv` from recovered — and `update`
 performs that `mv` itself before reporting failure, rather than leaving a broken tree and a
 message.
 
@@ -1459,42 +1525,49 @@ service makes — "attached sessions lose the request in flight and retry it" �
 portable instance has no second process to hand over to, so it cannot be closed here.
 `--check` exists so that unattended use can pick its own moment.
 
-### 7.5 Updating the updater itself
+### 7.5 Replacing the binary you are running
 
-The updater is the one binary nothing else can replace, so it replaces itself.
+Both ways in end up here, and the default target is usually the file the process was
+started from: `run` replaces its own executable after an accepted daily offer, and
+`update` with no `--target` resolves `./cortex-portable`, which is very often the binary
+being invoked. This is the fact that makes both safe, and it is also why the separate
+updater was never necessary (§7.2).
 
 **A process can rename its own executable on Unix.** It holds an open inode and keeps
 running from it regardless of what the path now points to; what fails is *writing into*
 the file (`ETXTBSY` on Linux). So both steps are renames, as in §7.4, and the consequence
 to keep in mind is that after the swap **the code still executing is the old code**.
-`--self-update` therefore does nothing else and says so: a run that went on to update
-`cortex-portable` too would be doing it with the binary it had just replaced, and
-reporting success for a version it never ran.
+So the caller does this **last** and then exits. `update` prints a line saying the
+process is still the old code when it has just replaced its own file, because otherwise
+the obvious next move — ask it `--version` in the same shell — gives the previous number
+and looks like a failed install.
 
-**The previous binary is kept, by name:** `cortex-portable-updater-old-<version>`, and
-**not deleted afterwards** — unlike the `.old` that §7.4 removes once `/healthz` answers.
-Two reasons, and the first is not hypothetical:
+**Two names are kept, by two different things, and the difference is deliberate:**
 
-- The updater is the recovery tool. If a new one cannot resolve releases — which is
-  exactly what shipped in `v0.10.4-portable.1` — then deleting the one that worked leaves
-  no way back but a manual download.
-- Verification is weaker here. `cortex-portable` proves itself by serving `/healthz`; an
-  updater can only be asked its version, which a broken build may well answer correctly.
+| Name | Written by | Deleted |
+|---|---|---|
+| `<self>-old` | `run`, replacing itself in place | never automatically — it is meant to be **seen and run** |
+| `<target>.old` | `update` | as soon as the new binary answers, unless `--keep-backup` |
 
-`--prune-old` removes the kept copies when the user is satisfied, which keeps the
-decision theirs.
+The plain suffix is for the copy somebody may need to *run*: a user whose new version
+misbehaves needs the old one obviously present and obviously executable, and a dotted
+suffix reads as debris to be cleaned up. The dotted one genuinely is debris, which is why
+§7.4 removes it once `/healthz` answers. `update --prune-old` removes both when the user
+is satisfied, plus the `-old-<version>` copies the separate binary used to leave, because
+a cleanup that ignores the files left by the version it replaced is not a cleanup.
 
-**`--check` reports on both binaries**, because somebody asking "is anything out of
-date" means both, and having to know to ask twice is how a stale updater survives for
-months. It is the failure that actually happened.
+**`--check` answers once**, about this binary. It had to report on *two* while there were
+two, because somebody asking "is anything out of date" means both — and having to know to
+ask twice is exactly how a stale updater survives for months. That is the failure that
+actually happened (§7.2).
 
 **One trap, found by doing it.** `release.Executable` verifies a download by running
-`<binary> version` — and the updater had only `--version`, no bare subcommand. So the
-check reported the freshly downloaded updater as unrunnable and refused, with a message
-guessing at a `noexec` mount. Nothing was installed, which is the fail-safe behaving, but
-self-update was impossible. Both binaries now answer `version`, and the check tries
-`--version` as a fallback so that a new updater can still verify an older one installed
-by `--ref`.
+`<binary> version`, and the binary shipped up to `v0.10.4-portable.3` answered only
+`--version`. So the check reported a freshly downloaded binary as unrunnable and refused,
+with a message guessing at a `noexec` mount. Nothing was installed, which is the fail-safe
+behaving correctly, but updating was impossible. Every spelling is answered now, and the
+check still tries `--version` as a fallback so that `--to` can verify one of those older
+releases.
 
 ### 7.6 What the verification does and does not prove
 
@@ -1504,12 +1577,12 @@ serving the wrong bytes. It does **not** prove **provenance**: anyone who can pu
 release, or tamper with both files, satisfies it. The cortex installer has the same
 property, and the honest statement is that this verifies integrity, not authorship.
 
-Closing it needs a signature over the checksums — `cosign` or `minisign`, with a key the
-updater carries — and that is a release-process change in `rossoctl/cortex`, which this
+Closing it needs a signature over the checksums — `cosign` or `minisign`, with a key this
+binary carries — and that is a release-process change in `rossoctl/cortex`, which this
 project changes no file in. It is §11's open question rather than a footnote here.
 
-One thing that *is* bounded: the updater refuses to replace a binary `--check` reports as
-already current unless `--ref` was given. So the common quiet failure — a download that
+One thing that *is* bounded: `update` refuses to replace a binary `--check` reports as
+already current unless `--to` was given. So the common quiet failure — a download that
 installs an older build over a newer one — needs an explicit flag.
 
 ## 8. Test plan: two macOS sandboxes, HTTPS between them

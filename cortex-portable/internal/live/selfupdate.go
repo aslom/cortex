@@ -18,9 +18,14 @@ import (
 // # The daily update check, in `run`
 //
 // `run` looks for a newer official release at most once a day, and offers to install it.
-// A separate cortex-portable-updater still exists and does more (--restart of another
-// instance, --target elsewhere, --ref to an older release, self-update); this is the path
-// that needs no second binary and no flag to discover.
+// This is the path that needs no flag to discover: it happens on the command people
+// already type. `update` is the one you reach for deliberately, and does more --
+// --restart of another instance, --target elsewhere, --to an older release, --list.
+//
+// The two share internal/release and internal/updater, so there is one implementation of
+// resolving, verifying and swapping a binary and two ways in. That mattered enough to
+// name: while updating was a separate BINARY there were two implementations of the offer
+// itself, and they disagreed about whether EOF meant "no".
 //
 // # Two different windows, which are easy to confuse
 //
@@ -150,7 +155,11 @@ func MaybeOffer(dir string, opt Options, out io.Writer, in io.Reader) (*Restart,
 		return nil, nil
 	}
 	now := timeNow()
-	if last := readStamp(dir); !last.IsZero() && now.Sub(last) < checkEvery {
+	// --update-check is a person asking the question now, so the daily window does not
+	// apply to it. The stamp is still WRITTEN below, because its other job is to stop a
+	// declined update from looping after the re-exec, and that job is the same either
+	// way.
+	if last := readStamp(dir); !opt.ForceUpdateCheck && !last.IsZero() && now.Sub(last) < checkEvery {
 		return nil, nil
 	}
 	// Before the network request and before any offer. See the type comment above: this
@@ -171,7 +180,15 @@ func MaybeOffer(dir string, opt Options, out io.Writer, in io.Reader) (*Restart,
 	}
 
 	unattended := opt.ApproveAll || in == nil
-	decision, available := decideOffer(opt.Version, rel.Version, rel.PublishedAt, now, releaseMinAge, unattended)
+	// The six-hour wait exists so that nothing takes a release in the window where it
+	// might still be withdrawn. --update-check is a human asking deliberately, and the
+	// plan below prints the release's age, so the wait is theirs to waive -- which is
+	// also the only way to see a release published in the last six hours at all.
+	minAge := releaseMinAge
+	if opt.ForceUpdateCheck && !unattended {
+		minAge = 0
+	}
+	decision, available := decideOffer(opt.Version, rel.Version, rel.PublishedAt, now, minAge, unattended)
 	switch decision {
 	case offerNothing:
 		return nil, nil
@@ -179,7 +196,8 @@ func MaybeOffer(dir string, opt Options, out io.Writer, in io.Reader) (*Restart,
 		// --yes approves the directory listing, not replacing an executable.
 		fmt.Fprintf(out, "\nnote: cortex-portable %s is available (you have %s). This run is\n"+
 			"      unattended, so nothing was changed. To install it:\n\n"+
-			"          cortex-portable-updater --latest --yes\n", available, orDash(opt.Version))
+			"          %s update --latest --yes\n", available, orDash(opt.Version),
+			livenames.SelfShort())
 		return nil, nil
 	}
 
@@ -197,6 +215,12 @@ func MaybeOffer(dir string, opt Options, out io.Writer, in io.Reader) (*Restart,
 	}
 	fmt.Fprintf(out, "\nAn update is available: %s -> %s\n\n", orDash(opt.Version), rel.Version)
 	fmt.Fprintf(out, "This will, OUTSIDE the directory above and nowhere else:\n")
+	if !rel.PublishedAt.IsZero() {
+		// Printed because the age rule may have been waived to get here: somebody who
+		// passed --update-check is entitled to see that the release is twenty minutes
+		// old before they say yes.
+		fmt.Fprintf(out, "  published  %s ago\n", now.Sub(rel.PublishedAt).Round(time.Minute))
+	}
 	fmt.Fprintf(out, "  download   %s\n", rel.AssetURL)
 	fmt.Fprintf(out, "  verify     against %s\n", rel.ChecksumsURL)
 	fmt.Fprintf(out, "  replace    %s\n", self)
@@ -204,7 +228,7 @@ func MaybeOffer(dir string, opt Options, out io.Writer, in io.Reader) (*Restart,
 	fmt.Fprintf(out, "  restart    this command, with the same arguments, using the new binary\n")
 	fmt.Fprintf(out, "\nThe directory is untouched either way. Declining is remembered for a day.\n")
 
-	approved, answered := askYesNo(out, in)
+	approved, answered := AskYesNo(out, in, "Update and restart? [y/N] ")
 	switch {
 	case !answered:
 		fmt.Fprintf(out, "\nnobody answered, so nothing was changed. Continuing with %s.\n", orDash(opt.Version))
@@ -274,18 +298,40 @@ func installOver(self string, rel *release.Release, out io.Writer) (kept string,
 	return old, nil
 }
 
-// askYesNo reports whether an answer ARRIVED as well as what it was.
+// AskYesNo reports whether an answer ARRIVED as well as what it was.
 //
-// The distinction is the same one cortex-portable-updater needed, and for a sharper
-// reason here: this runs on the path that starts a SERVER. Reading EOF as "no" is
-// survivable; blocking a server's startup waiting for an answer that will never come is
-// not. Unattended runs never reach this function at all -- see offerNote -- so this is
-// the belt to that braces.
-func askYesNo(out io.Writer, in io.Reader) (approved, answered bool) {
+// # Why both bools, and not just the answer
+//
+// Conflating them produced a real bug. A run with no human on the other end -- CI, a
+// cron job, `< /dev/null` -- reads EOF, which a single-bool version returned as "no".
+// That is safe but it is not true, and it printed "not approved; nothing was changed"
+// with exit 0, as though somebody had considered the plan and declined it.
+//
+// The reason is sharper on the path this package serves, which is the one that starts a
+// SERVER: reading EOF as "no" is survivable, and blocking a server's startup waiting for
+// an answer that will never come is not. Unattended runs never reach this function at
+// all -- see offerNote -- so this is the belt to that braces.
+//
+// # Why there is no terminal DETECTION here
+//
+// There was, in the separate updater this merged in, and it cannot work:
+// os.Stdin.Stat() with ModeCharDevice answers yes to /dev/null as readily as to a
+// terminal, because both are character devices. Only an ioctl distinguishes them, which
+// means golang.org/x/term, which `go mod tidy -diff` gates against. Observing whether
+// an answer ARRIVES needs no detection at all, and is right for pipes, closed stdin and
+// /dev/null alike.
+//
+// # Why it is exported
+//
+// Because `update` asks the same question in different words, and this is too easy to
+// get subtly wrong to keep two copies of. There were two while updating was a separate
+// binary, and the copy in that binary was the one that still had the Stat check. prompt
+// carries the wording, which is all that genuinely differed.
+func AskYesNo(out io.Writer, in io.Reader, prompt string) (approved, answered bool) {
 	if in == nil {
 		return false, false
 	}
-	fmt.Fprint(out, "\nUpdate and restart? [y/N] ")
+	fmt.Fprintf(out, "\n%s", prompt)
 	var answer string
 	if _, err := fmt.Fscanln(in, &answer); err != nil && strings.TrimSpace(answer) == "" {
 		if errors.Is(err, io.EOF) || err != nil {

@@ -7,15 +7,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
-// The two binaries a release tarball holds. Both are extracted by name and nothing
-// else is unpacked (see extractBinary).
-const (
-	BinaryPortable = "cortex-portable"
-	BinaryUpdater  = "cortex-portable-updater"
-)
+// BinaryPortable is the one file a release tarball holds, and the only entry extracted
+// from it by name -- nothing else is unpacked (see extractBinary).
+//
+// It was two until updating became a subcommand: the tarball also carried a
+// cortex-portable-updater, which is the same program by another name now. Releases from
+// v0.10.4-portable.5 on hold one binary.
+const BinaryPortable = "cortex-portable"
 
 // extractBinary pulls the one file this updater cares about out of tgz and returns its
 // path. The rest of the archive is ignored rather than unpacked.
@@ -116,12 +118,11 @@ func StageDir(target string) (dir string, besideTarget bool, err error) {
 //
 // Checked by running the staged binary's own `version`, which is the cheapest thing it
 // can do and also confirms it is this program rather than some other file of the right
-// name. Both binaries answer `version` with a line beginning "cortex-portable", which
-// is what makes one check serve both.
+// name.
 func Executable(path string) error {
-	// BOTH spellings, in this order. `version` is what both current binaries answer,
-	// and --version is the fallback for an older updater being installed by --ref: the
-	// releases up to v0.10.4-portable.3 shipped an updater that had only the flag, and a
+	// BOTH spellings, in this order. `version` is what every current binary answers, and
+	// --version is the fallback for an OLD release being installed by --to: the releases
+	// up to v0.10.4-portable.3 shipped a second binary that had only the flag, and a
 	// check that knew one spelling reported those as unrunnable.
 	out, err := runVersion(path, "version")
 	if err != nil {
@@ -141,3 +142,8 @@ func Executable(path string) error {
 	}
 	return nil
 }
+
+// AssetPlatform is the os/arch this binary would download for, as it appears in an
+// asset name. For messages: a release that has no build for this platform is otherwise
+// a confusing 404.
+func AssetPlatform() string { return runtime.GOOS + "/" + runtime.GOARCH }

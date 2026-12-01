@@ -201,16 +201,26 @@ Two things it will not do:
 
 `--no-update-check` switches it off completely, including the network request.
 
-For anything beyond that — updating a binary somewhere else, restarting an instance that
-is already running, or installing a specific or older release — use the updater:
+`--update-check` is the opposite: look **now**, whatever the stamp says, and waive the
+six-hour wait so a release published this morning can be seen.
+
+For anything beyond the daily offer — updating a binary somewhere else, restarting an
+instance that is already running, listing what exists, or installing a specific or older
+release — use `update`:
 
 ```sh
-./cortex-portable-updater                 # ask about the newest release
-./cortex-portable-updater --latest --yes  # the newest, unattended
-./cortex-portable-updater --check         # exit 0 current, 10 update available
-./cortex-portable-updater --restart       # ...and restart the running instance
-./cortex-portable-updater --ref v0.10.4-portable.1 --yes   # a specific one
+./cortex-portable update                  # ask about the newest release
+./cortex-portable update --latest --yes   # the newest, unattended
+./cortex-portable update --check          # exit 0 current, 10 update available
+./cortex-portable update --list           # every release, newest first
+./cortex-portable update --restart        # ...and restart the running instance
+./cortex-portable update --to v0.10.4-portable.1 --yes     # a specific one
+./cortex-portable update --prune-old      # delete the kept copies of old binaries
 ```
+
+It writes two things and no more: the binary it was pointed at, and a staging directory it
+deletes. That is the one place this tool writes outside the directory `run` owns, and it
+prints every path before touching one.
 
 ### Stopping it from another shell
 
@@ -363,10 +373,14 @@ traffic with a published CA.
 
 ```
 cortex-portable run     [--dir DIR] [--yes] [--upstream-ca FILE] [--bridge-port N]
+                        [--update-check | --no-update-check]
 cortex-portable env     [--for AGENT] [--format sh|json]
 cortex-portable exec    [--for AGENT] -- COMMAND [ARG...]
 cortex-portable export  [--since D] [--session ID] [--with-tool-calls]
+cortex-portable ca
 cortex-portable agentop observe [--endpoint URL] [--no-save-prefs]
+cortex-portable nono    [--server] [--agent] [--out DIR] [--allow-domain HOST]
+cortex-portable update  [--check | --list | --to VERSION] [--restart] [--yes]
 cortex-portable rm      [--dir DIR] [--yes]
 cortex-portable version
 ```
@@ -384,6 +398,20 @@ cortex-portable version
 | `--since D` `--session ID` | `export` only. `D` is a duration (`24h`) or a day count (`7d`); `--session` is repeatable and comma-separated |
 | `--endpoint URL` | `observe` only. Defaults to this machine's instance |
 | `--no-save-prefs` | `observe` only. Do not save the viewer's settings at all |
+| `--update-check` | `run` only. Look for a newer release **now**, whatever the daily stamp says, and waive the six-hour minimum age |
+| `--no-update-check` | `run` only. Skip the daily look entirely, network request included |
+| `--check` | `update` only. Resolve and compare; change nothing. Exit **0** when current, **10** when an update is available, so a script branches on the code |
+| `--list` | `update` only. Every published release, newest first, with its date and whether it has a build for this platform |
+| `--to VERSION` | `update` only. Install this release, including an older one. The one way to move backwards, and it skips the age wait. `--ref` is its older spelling |
+| `--latest` | `update` only. The newest release whatever is installed now — for a `dev` or `main` build, which has no position in the version sequence |
+| `--target PATH` | `update` only. The binary to replace. Default `./cortex-portable`, then the one on `PATH` |
+| `--restart` | `update` only. After replacing, stop the running instance and start the new binary with the flags it was started with |
+| `--min-age D` | `update` only. How old a release must be before an **unattended** install takes it. Default `6h`, matching cortex's own `update.wait`; `0` disables it |
+| `--keep-backup` `--prune-old` | `update` only. Keep `<target>.old` after a success; or delete the kept copies of previous binaries and exit |
+
+Two commands write **outside** the directory `run` owns, and they are the only two:
+`nono` writes the sample profiles where you ask for them, and `update` writes the binary
+where you keep it. Both print every path first.
 
 ### Ports
 

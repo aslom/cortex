@@ -30,7 +30,8 @@ import (
 // Keep each list in the order a reader wants it — what the command is mainly for first —
 // rather than alphabetically; `cliflags.Known` sorts for the error message itself.
 var cmdFlags = map[string][]string{
-	"run":     {"--dir", "--yes", "--upstream-ca", "--bridge-port", "--help"},
+	"run": {"--dir", "--yes", "--upstream-ca", "--bridge-port", "--update-check",
+		"--no-update-check", "--help"},
 	"env":     {"--for", "--format", "--ca-file", "--bundle-file", "--help"},
 	"exec":    {"--for", "--ca-file", "--bundle-file", "--help"},
 	"export":  {"--since", "--session", "--with-tool-calls", "--help"},
@@ -38,6 +39,8 @@ var cmdFlags = map[string][]string{
 	"rm":      {"--dir", "--yes", "--help"},
 	"observe": {"--endpoint", "--no-save-prefs", "--help"},
 	"nono":    {"--server", "--agent", "--dir", "--out", "--allow-domain", "--force", "--help"},
+	"update": {"--check", "--list", "--to", "--latest", "--target", "--restart", "--force",
+		"--min-age", "--keep-backup", "--prune-old", "--yes", "--ref", "--help"},
 }
 
 // flagArg is the value a flag takes, shown beside it. Without these the flag list said
@@ -56,6 +59,10 @@ var flagArg = map[string]string{
 	"--endpoint":     "URL",
 	"--out":          "DIR",
 	"--allow-domain": "HOST",
+	"--to":           "VERSION",
+	"--ref":          "VERSION",
+	"--target":       "PATH",
+	"--min-age":      "D",
 }
 
 // flagHelp is one line per flag. A single map keyed by flag name rather than per command,
@@ -63,7 +70,7 @@ var flagArg = map[string]string{
 // in `rm` had better not diverge, and one entry makes that structural.
 var flagHelp = map[string]string{
 	"--dir":             "use DIR instead of ./" + livenames.DirName,
-	"--yes":             "approve the printed listing without asking (for CI)",
+	"--yes":             "approve what was printed without asking (for CI)",
 	"--upstream-ca":     "additionally trust CA file F when connecting upstream, for a\nself-hosted model server with a private CA",
 	"--bridge-port":     "terminate TLS on port N as well (repeatable; default 443, 8443)",
 	"--for":             "claude | codex | opencode | bob | pi | any. All nine variables go\nto every agent; --for adds what is specific to one",
@@ -80,7 +87,40 @@ var flagHelp = map[string]string{
 	"--out":             "write into DIR instead of the current directory",
 	"--allow-domain":    "a host the agent may reach through the proxy (repeatable).\nHostnames only: a path glob makes nono intercept TLS itself",
 	"--force":           "replace the files if they already exist",
+	"--update-check":    "look for a newer release now, whatever the daily stamp says,\nand waive the six-hour minimum age",
+	"--no-update-check": "skip the daily look for a newer release, network request included",
+	"--check":           "resolve and compare only; change nothing. Exit 0 current,\n10 an update is available",
+	"--list":            "list the published releases, newest first. Changes nothing",
+	"--to":              "install this release, including an older one. Skips the age\nwait, because naming a release is a deliberate act",
+	"--ref":             "the same as --to; the spelling the separate updater used",
+	"--latest":          "install the newest release whatever is installed now, for a\ndev or main build that cannot be ordered against one",
+	"--target":          "the binary to replace. Default ./cortex-portable, then PATH",
+	"--restart":         "after replacing, stop the running instance and start the new\nbinary with the flags it was started with",
+	"--min-age":         "how old a release must be before an UNATTENDED install takes\nit (default 6h, matching cortex's own update.wait). 0 is off",
+	"--keep-backup":     "leave <target>.old in place after a successful update",
+	"--prune-old":       "delete the kept copies of previous binaries, and exit",
 	"--help":            "this text",
+}
+
+// cmdFlagHelp overrides flagHelp for one command, and exists because two flags finally
+// broke the premise that a flag means the same thing everywhere it appears.
+//
+// That premise held for a long time and is still the default -- `--dir` in `run` and in
+// `rm` had better not diverge, and one entry makes that structural. But `--force` means
+// "overwrite the sample profiles" to `nono` and "SIGKILL the server if SIGINT does not
+// stop it" to `update`, and those are not the same flag wearing one description. A single
+// entry covering both read as a run-on sentence that was wrong half the time.
+//
+// So: an override, keyed by command AND flag, with flagHelp as the fallback. The rule
+// that matters is unchanged -- there is still exactly one place a given command's
+// description of a given flag comes from, and both the help and the unknown-flag error
+// read it.
+var cmdFlagHelp = map[string]map[string]string{
+	"update": {
+		"--force": "with --restart: SIGKILL the running instance if SIGINT does\n" +
+			"not stop it. That discards up to a minute of cost history,\nwhich is why it is not the default",
+		"--yes": "do not ask. The plan still prints, so CI logs show what\nchanged",
+	},
 }
 
 // cmdSynopsis and cmdAbout are the two lines of context a focused help still needs: how
@@ -95,6 +135,7 @@ var cmdSynopsis = map[string]string{
 	"rm":      "@SELF@ rm [--dir DIR] [--yes]",
 	"observe": "@SELF@ agentop observe [--endpoint URL]",
 	"nono":    "@SELF@ nono [--server] [--agent] [--dir DIR] [--out DIR]",
+	"update":  "@SELF@ update [--check | --list | --to VERSION] [--restart] [--yes]",
 }
 
 var cmdAbout = map[string]string{
@@ -118,12 +159,22 @@ var cmdAbout = map[string]string{
 	"rm": "Delete the directory `run` created, after proving this tool created it and asking.\n" +
 		"Refuses a directory with no descriptor of ours, or one a server is still using.",
 	"observe": "agentop's traffic viewer, built in -- agentop does not need to be installed.",
-	"nono":    "Write sample nono sandbox profiles -- one to run the server, one to run an agent\nagainst it -- into the current directory, and print how to start both. This is the\none command here that writes outside the directory `run` owns, so it prints every\npath first and refuses to overwrite: the files are samples meant to be edited.\n\nIt does not touch ~/.config/nono. Installing them is one printed `cp`, because\nwhere nono looks for profiles is nono's business, not ours.",
+	"update": "Replace this binary with a published release, after printing what will\n" +
+		"change and asking. Verifies a SHA-256 against the release's own checksums.txt,\n" +
+		"proves the download runs before installing it, and keeps the previous binary\n" +
+		"until it does.\n\n" +
+		"This writes OUTSIDE the directory `run` owns -- a binary, where you keep it --\n" +
+		"and that is the whole of the difference from the rest of this tool. Nothing\n" +
+		"else is touched: not your home directory, not the " + livenames.DirName + " directory.\n\n" +
+		"Updating was a second binary until v0.10.4-portable.5. One binary means one\n" +
+		"version to keep current, which is one fewer thing that can be stale -- and a\n" +
+		"stale updater is the failure that actually happened.",
+	"nono": "Write sample nono sandbox profiles -- one to run the server, one to run an agent\nagainst it -- into the current directory, and print how to start both. This is the\none command here that writes outside the directory `run` owns, so it prints every\npath first and refuses to overwrite: the files are samples meant to be edited.\n\nIt does not touch ~/.config/nono. Installing them is one printed `cp`, because\nwhere nono looks for profiles is nono's business, not ours.",
 }
 
 // subHelpOrder is the order commands are listed in, which is the order someone meets
 // them rather than alphabetical.
-var subHelpOrder = []string{"run", "env", "exec", "export", "ca", "observe", "nono", "rm"}
+var subHelpOrder = []string{"run", "env", "exec", "export", "ca", "observe", "nono", "update", "rm"}
 
 // printSubHelp writes focused help for one command. Returns false if there is none, so
 // the caller can fall back rather than print an empty section.
@@ -141,7 +192,7 @@ func printSubHelp(w io.Writer, cmd string) bool {
 		fmt.Fprintf(w, "Flags:\n")
 		width := flagColumn(flags)
 		for _, f := range flags {
-			printFlagLine(w, f, width)
+			printFlagLine(w, f, width, flagDesc(cmd, f))
 		}
 		fmt.Fprintln(w)
 	}
@@ -151,12 +202,11 @@ func printSubHelp(w io.Writer, cmd string) bool {
 
 // printFlagLine lays out one flag, continuing any extra lines under the description
 // column so a two-line explanation still reads as one entry.
-func printFlagLine(w io.Writer, flag string, width int) {
+func printFlagLine(w io.Writer, flag string, width int, desc string) {
 	spelled := flag
 	if arg := flagArg[flag]; arg != "" {
 		spelled = flag + " " + arg
 	}
-	desc := flagHelp[flag]
 	if desc == "" {
 		fmt.Fprintf(w, "  %s\n", spelled)
 		return
@@ -166,6 +216,16 @@ func printFlagLine(w io.Writer, flag string, width int) {
 	for _, extra := range lines[1:] {
 		fmt.Fprintf(w, "  %-*s  %s\n", width, "", extra)
 	}
+}
+
+// flagDesc is the single lookup for "what does this flag do, HERE": the command's own
+// override if it has one, and the shared line otherwise. One function so that a second
+// reader of these tables cannot forget the override exists.
+func flagDesc(cmd, flag string) string {
+	if over, ok := cmdFlagHelp[cmd][flag]; ok {
+		return over
+	}
+	return flagHelp[flag]
 }
 
 // flagColumn is the width of the widest flag in this set, so a long one does not push
@@ -198,6 +258,7 @@ var cmdBrief = map[string]string{
 	"ca":      "print the embedded bridge CA certificate",
 	"observe": "agentop's traffic viewer, built in",
 	"nono":    "write sample nono sandbox profiles for both halves",
+	"update":  "replace this binary with a published release",
 	"rm":      "delete the directory `run` created",
 }
 

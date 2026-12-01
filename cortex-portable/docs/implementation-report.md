@@ -28,7 +28,7 @@ keep asking.
 | §5 One directory, approval, refusals, loopback only | **Done** |
 | §6.1–6.4 `run` / `env` / `exec` / `rm`, discovery, per-agent | **Done** |
 | §6.5 `--isolate`, TUI, `--generate-ca` | **Not built** (out of scope in the design) |
-| §7 `cortex-portable-updater` | **Built and proven against real GitHub releases.** Resolve, verify, replace, roll back, restart, and `--self-update` |
+| §7 `cortex-portable update` | **Built and proven against real GitHub releases.** Resolve, verify, replace, roll back, restart, `--list`, and `--to` any published release. A daily check in `run` offers one and never installs unattended. Merged from a second binary — see finding q |
 | §8 release workflow | **Built**: `.github/workflows/cortex-portable-release.yml`, three jobs, 4-way matrix, caching, and a gate that fails the release if any existing upstream file is modified |
 | Version scheme (`internal/version`) | **Built**: upstream version plus a mandatory `-portable.N` counter, ordered as a tuple |
 | §6.7.1 `tool-prune` / `inference-router`, §6.7.3 `--export-dir`, §6.7.4 `egress_allow_hosts`, §6.7.5 `observe` | **Not built** — designed, ordered by value in §6.7 |
@@ -41,23 +41,44 @@ keep asking.
 ## 2. What was built
 
 ```
-cortex-portable/
-  cmd/cortex-portable/main.go     368   four subcommands, flag parsing, exit codes
-  internal/livenames/               220   names, the five pinned ports, descriptor, Find
-  internal/embedca/                 220   the embedded CA + an in-memory tlsbridge.CASource
-    ca.crt.b64, ca.key.b64                base64 under a required marker
-  internal/live/
-    dir.go                          166   Resolve, CheckDir refusals, Inspect
-    config.go                       166   the config template
-    setup.go                        273   approval, create, descriptor, Remove
-    serve.go                        417   the live subset of cortex's main()
-  internal/clientenv/               396   discovery, identity checks, env, exec
-  internal/guard/                   204   (tests only) the structural guarantees
-  test/agentsim/                    157   a simulated agent: reads only its environment
-  test/e2e/                         614   a simulated LLM + the end-to-end suite
-  scripts/gen-ca.sh                       regenerate the CA (run once, commit)
-  Makefile                                build, release (4 platforms), check
+cortex-portable/                        code  tests
+  cmd/cortex-portable/                            THE ONLY main package
+    main.go                            910        dispatch, run, env, exec, export, ca, rm
+    update.go                          604        resolve, verify, replace, restart, list
+    help.go                            328        one flag table, read by help AND errors
+    nono.go                            219        sample nono sandbox profiles
+    version.go                          90        read from debug.ReadBuildInfo, not a const
+  internal/live/                      1785   1014 THE WRITER: the approved directory
+    serve.go                           470        the live subset of cortex's main()
+    setup.go                           427        approval, create, descriptor, pid
+    selfupdate.go                      377        the daily check inside `run`
+    dir.go                             189        Resolve, CheckDir refusals, Inspect
+    config.go                          166        the config template
+  internal/release/                    717    158 resolve, download, verify, extract, list
+  internal/clientenv/                  633    321 WRITES NOTHING: discovery, env, exec, export
+  internal/updater/                    492    148 identify a running instance, swap a binary
+  internal/livenames/                  440    206 names, five pinned ports, descriptor, Find
+  internal/nonoconf/                   372    329 the two nono profiles
+  internal/version/                    261    154 the version scheme and its ordering
+  internal/embedca/                    220    139 the embedded CA + in-memory CASource
+    ca.crt.b64, ca.key.b64                         base64 under a required marker
+  internal/stats/                      197      0 opt-in counters. Nothing imports it yet
+  internal/childca/                    176    172 a temp CA file for a child's lifetime
+  internal/view/                       137    101 THE VIEWER: agentop's TUI
+  internal/cliflags/                    88     56 an unknown flag made useful
+  internal/guard/                        0    377 (tests only) the structural guarantees
+  test/e2e/                            148   1559 a simulated LLM with its own CA + the suite
+  test/agentsim/                       157      0 a simulated agent: reads only its environment
+  test/fakebin/                         37      0 a stand-in binary, so a handoff is provable
+  scripts/gen-ca.sh, scripts/demo.sh              regenerate the CA; a guided walkthrough
+  Makefile                                        build, release (4 platforms), check
+                                    ------  -----
+                                      7769   4299
 ```
+
+**One main package, and a test says so.** Updating shipped as a second binary for four
+releases and is `cortex-portable update` now; finding q has the cost of the split and what
+replaced the guarantee the Go toolchain used to give for free.
 
 `internal/live/serve.go` is the interesting file: it is cortex's `cmd/cortex/main.go`
 reduced to the live path, 417 lines against 1,617, assembled entirely from `core/`
@@ -407,7 +428,7 @@ against real GitHub, not a fake:
 | the age rule | refused a release two minutes old; `--min-age 0` installed it |
 | download | asset fetched, SHA-256 matched the published `checksums.txt` by hand |
 | replace | atomic rename, old binary kept until the new one answered |
-| self-update | replaced the running updater, kept `…-old-v0.10.4-portable.1`, which still runs |
+| self-update | replaced the running updater, kept `…-old-v0.10.4-portable.1`, which still runs. *Since removed with the second binary — finding q* |
 
 Four assumptions failed in ways no local test could have shown, and each is a class:
 
@@ -514,10 +535,10 @@ in different parts of one file. They are one map now, read by both the help and 
 
 On `-V`: Python (`-V`/`-VV`), curl and every clap-based CLI use `-V` for version and leave
 `-v` for *verbose*; GNU coreutils gives version no short form at all for the same reason.
-All four spellings now answer in both binaries — and that is not cosmetic, because
-`release.Executable` verifies a download by running `<binary> version`, which is how an
-updater that knew only `--version` once declared itself unrunnable and blocked
-`--self-update`.
+All four spellings now answer — and that is not cosmetic, because `release.Executable`
+verifies a download by running `<binary> version`, which is how a release that knew only
+`--version` once declared itself unrunnable and blocked updating altogether. (Written when
+there were two binaries that both had to agree about this; there is one now — finding q.)
 
 **The test for it caught a panic on its first run**: bare `help` did `args[1:]` on a slice
 the dispatch had already sliced. A crash in the one command a confused user reaches for.
@@ -542,8 +563,8 @@ the point: it fails on the clever one.
 
 ### n. A refusal is a poor default, three rewrites in
 
-`cortex-portable-updater` on a `dev` build refused to act, because a dev version cannot be
-ordered against a release. The message was rewritten twice — first to name the version it
+Updating a `dev` build refused to act, because a dev version cannot be ordered against a
+release. The message was rewritten twice — first to name the version it
 already knew, then to offer `--latest` so no string needed copying — and all three versions
 still **refused by default**. The user's correction was the whole diagnosis: *make it always
 want to update to the latest official version; if the current version is dev then ask, but
@@ -600,6 +621,66 @@ test.
 A fourth, same shape: I called `export` broken when it printed nothing, having compared it
 against a `curl` that ran **after** it, once the archive had flushed. *Two observations
 taken at different times are not a comparison.*
+
+### q. Two binaries was one binary's worth of function and two versions' worth of risk
+
+Updating shipped as a second executable, `cortex-portable-updater`, in the same tarball,
+for four releases. The argument for it is in design.md §7.2 and it was not silly: a
+serving instance holds five pinned ports, so it must stop listening before a replacement
+can bind, and a process that has exited cannot report that the restart failed. Something
+outside has to hold that sequence.
+
+**The error was in the next step.** "Something outside" is a *process*, not a *program*.
+`cortex-portable update --restart` runs in its own process from its own shell, exactly as
+the separate binary did; being built from the same source changes nothing about who holds
+the sequence. The mechanical fact both depend on — renaming a running binary's file is
+fine on Unix, because the process keeps its open inode — was already documented in the
+separate binary's own comments.
+
+What the split cost, in the order the costs showed up:
+
+| | |
+|---|---|
+| a second version to keep current | the updater shipped in `v0.10.4-portable.1` could not resolve a release **at all**, so fixing it required the broken binary to update itself |
+| `--self-update`, ~80 lines | existed *only* because there were two binaries, and had a weaker verification story: a server proves itself by answering `/healthz`, an updater can only be asked its version — which a broken build answers correctly |
+| `--prune-old` | existed only because `--self-update` kept `-old-<version>` copies it could not safely delete |
+| two answers to one question | `--check` had to report on both binaries, because "is anything out of date" means both. Having to know to ask twice is how a stale updater survives for months |
+| a second name to discover | `cortex-portable update` is guessable; a second executable has to be told to you, and the tarball carried it either way |
+
+Against that, merging costs one thing — a network path and a write outside the approved
+directory now sit in the binary that makes the §5 guarantee — and `run`'s daily check had
+already spent it. The merge put the whole of it in one place instead of splitting it
+across a boundary that implied a separation the code no longer had.
+
+**What the toolchain used to prove, a test now proves.** While they were separate
+programs, no import graph could connect the update path to the half of the binary that
+promises to write nothing. `internal/guard.TestTheUpdatePathIsUnreachableFromTheClientPath`
+replaces that: `internal/clientenv` must not reach `internal/release` or
+`internal/updater` through any import path. Neither existing rule would have caught it —
+the other import-graph rules name packages by hand, and the AST audit reads only
+`clientenv`'s own files, so a call to `updater.Replace` contains no `os.Rename` of its own
+and would have passed while the guarantee quietly died. Mutation-checked: making
+`clientenv` import `internal/updater` fails it by name.
+
+**Three things the merge turned up that were not about the merge.**
+
+1. **The release workflow stamped `release.Repo` on the updater only.** `-X
+   $rpkg.Repo=${{ github.repository }}` tells a binary where it was published so a build
+   from any fork looks for updates in the right place. It was never on the
+   `cortex-portable` build, because that binary never resolved a release. Merging moved
+   the resolution there, and without moving the ldflag `update` would have resolved
+   against whatever the source happens to default to.
+2. **`cortex-portable-updater`'s own `ask()` still had the `os.Stdin.Stat()` check** that
+   `internal/live` had already removed — /dev/null is a character device too, so `Stat`
+   cannot tell it from a terminal. Two copies of a subtle decision, and the second had not
+   learned. It is one exported `live.AskYesNo` now, with the reason in its doc comment.
+3. **A test named in a comment did not exist.** `TestUpdate_TwoReleases` explained that the
+   fixture dates its releases in 2006, so the age rule is satisfied rather than exercised
+   there, and pointed at `TestUpdater_RefusesWhenPublicationIsUnknown` for the absence
+   case. There was no such test. It is written now, and it found that the age rule was
+   gating *interactive* runs too — which contradicts the flag's own documented meaning
+   ("before an **unattended** install takes it") and the comment sitting above it. The rule
+   now applies where it says it applies.
 
 ## 7. Known limitations of this verification
 

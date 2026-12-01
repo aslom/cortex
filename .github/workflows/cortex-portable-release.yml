@@ -166,20 +166,23 @@ jobs:
           rpkg=github.com/aslom/cortex-portable/internal/release
           # CGO off: the only cgo dependency in core is the cpex plugin, behind a tag this
           # binary never sets, and that is what makes one static binary per platform.
+          # release.Repo is stamped HERE, not just defaulted in the source, so a build
+          # from any fork looks for updates where it was actually published. This moved
+          # onto this build when updating became a subcommand: it used to be set only on
+          # the separate cortex-portable-updater, and leaving it off would make `update`
+          # resolve against whatever the source happens to default to.
           go build -tags "$(cat .build-tags)" -trimpath -ldflags="-s -w \
             -X main.version=$version \
             -X $vpkg.portable=$version \
             -X $vpkg.upstream=${{ steps.v.outputs.upstream }} \
-            -X $vpkg.upstreamCommit=${{ steps.v.outputs.commit }}" \
-            -o dist/cortex-portable ./cmd/cortex-portable
-          # The updater is told where it was published, so a build from any fork looks for
-          # updates in the right place rather than trusting a default.
-          go build -trimpath -ldflags="-s -w \
-            -X main.selfVersion=$version \
+            -X $vpkg.upstreamCommit=${{ steps.v.outputs.commit }} \
             -X $rpkg.Repo=${{ github.repository }}" \
-            -o dist/cortex-portable-updater ./cmd/cortex-portable-updater
+            -o dist/cortex-portable ./cmd/cortex-portable
+          # ONE binary in the tarball. Updating was a second executable until
+          # v0.10.4-portable.5 and is `cortex-portable update` now; see
+          # cortex-portable/docs/design.md section 7.
           tar -C dist -czf "cortex-portable_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz" \
-            cortex-portable cortex-portable-updater
+            cortex-portable
 
       - uses: actions/upload-artifact@v4
         with:
@@ -224,7 +227,8 @@ jobs:
           \`github.com/rossoctl/cortex/core\` and the run for this build verified that no
           existing file of the cortex repository is modified or deleted.
 
-          Each tarball holds \`cortex-portable\` and \`cortex-portable-updater\`.
+          Each tarball holds one binary, \`cortex-portable\`. Updating is built in:
+          \`cortex-portable update\` (\`--check\`, \`--list\`, \`--to VERSION\`, \`--restart\`).
 
           \`\`\`sh
           tar xzf cortex-portable_${version}_darwin_arm64.tar.gz

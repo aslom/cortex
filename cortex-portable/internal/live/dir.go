@@ -21,12 +21,21 @@ type Options struct {
 	BridgePorts []int
 	// Version is the binary's version string, recorded in the descriptor.
 	Version string
-	// LaunchArgs are the flags this run was given, recorded so an updater can restart
-	// the instance as it is rather than as a default one. See Descriptor.LaunchArgs.
+	// LaunchArgs are the flags this run was given, recorded so `update --restart` can
+	// restart the instance as it is rather than as a default one. See
+	// Descriptor.LaunchArgs.
 	LaunchArgs []string
 	// NoUpdateCheck is --no-update-check: skip the daily look for a newer release,
 	// including the network request. See internal/live/selfupdate.go.
 	NoUpdateCheck bool
+	// ForceUpdateCheck is --update-check: look NOW, whatever the stamp says, and waive
+	// the six-hour minimum age so a release published this morning can be seen.
+	//
+	// It is the opposite end of NoUpdateCheck rather than a separate feature, and the
+	// two are mutually exclusive at the flag parser. Unattended runs ignore it: --yes
+	// approves a directory listing and never an executable swap, so forcing the CHECK
+	// in CI can still only produce a printed note.
+	ForceUpdateCheck bool
 }
 
 // Resolve turns Options into an absolute directory and checks it is safe to write and,

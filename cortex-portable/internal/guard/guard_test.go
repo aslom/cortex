@@ -301,3 +301,77 @@ func TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath(t *testing.T) {
 		}
 	}
 }
+
+// TestTheUpdatePathIsUnreachableFromTheClientPath.
+//
+// This rule exists BECAUSE of the merge. While updating was a separate binary, no import
+// graph could connect it to `env`/`exec`/`export`: the Go toolchain gave that for free,
+// because the two were different programs. One binary gives it up, and this replaces it.
+//
+// internal/release downloads from the network and writes files; internal/updater
+// replaces binaries, signals processes and starts new ones. Both write OUTSIDE the one
+// approved directory, which is the widest write in this program -- and `env`, `exec` and
+// `export` promise they write nothing, anywhere.
+//
+// Neither existing rule would catch a path from clientenv to these. The import-graph
+// rules name internal/live, internal/view, internal/childca and internal/nonoconf by
+// hand, and the AST audit reads only clientenv's own files -- so a call to
+// updater.Replace would contain no os.Rename of its own and the audit would pass while
+// the guarantee quietly died. That is the same gap internal/childca opened, closed the
+// same way.
+func TestTheUpdatePathIsUnreachableFromTheClientPath(t *testing.T) {
+	forbidden := map[string]string{
+		modulePath + "/internal/release": "downloads from the network and writes files into a " +
+			"staging directory",
+		modulePath + "/internal/updater": "replaces binaries, signals processes and starts new ones",
+	}
+	out, err := exec.Command("go", "list", "-deps", clientPkg).Output()
+	if err != nil {
+		t.Fatalf("go list -deps %s: %v", clientPkg, err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if what, bad := forbidden[dep]; bad {
+			t.Fatalf("%s imports %s (directly or through another package).\n\n"+
+				"%s %s, which is the widest write this program performs -- outside the one "+
+				"directory `run` approved. %s promises it writes nothing at all, anywhere.\n\n"+
+				"While updating was a separate BINARY the Go toolchain gave this for free. It is "+
+				"one binary now, so this test is what replaces that. Updating belongs in "+
+				"cmd/cortex-portable, where writes are allowed and visible.",
+				clientPkg, dep, dep, what, clientPkg)
+		}
+	}
+}
+
+// TestThereIsExactlyOneCommandBinary is the merge, stated as a property.
+//
+// cortex-portable shipped two executables in one tarball: itself and a
+// cortex-portable-updater that resolved releases, replaced binaries and could update
+// itself. Merging them removed a second version to keep current -- which is a second
+// thing that can be STALE, and it was: the updater shipped in v0.10.4-portable.1 could
+// not download anything, and fixing it required the broken binary to update itself.
+//
+// So this is not tidiness. A second main package reintroduces a second version number, a
+// second thing in the tarball, and a second answer to "is anything out of date". If one
+// is ever genuinely needed, this test is where the argument for it goes.
+func TestThereIsExactlyOneCommandBinary(t *testing.T) {
+	root := repoRoot(t)
+	cmdDir := filepath.Join(root, "cmd")
+	entries, err := os.ReadDir(cmdDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, e := range entries {
+		if e.IsDir() {
+			found = append(found, e.Name())
+		}
+	}
+	if len(found) != 1 || found[0] != "cortex-portable" {
+		t.Errorf("cmd/ holds %v, want exactly [cortex-portable].\n\n"+
+			"Updating used to be a second binary and is a subcommand now, because a second "+
+			"executable is a second version to keep current -- and the one that shipped in "+
+			"v0.10.4-portable.5's predecessor could not download anything, so fixing it needed "+
+			"the broken binary to fix itself. If a second binary is genuinely needed, say why "+
+			"here.", found)
+	}
+}

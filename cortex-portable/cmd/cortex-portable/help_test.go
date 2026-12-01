@@ -22,9 +22,10 @@ func TestEveryCommandAnswersItsOwnHelp(t *testing.T) {
 		{"ca", "--help"}, {"rm", "--help"}, {"rm", "-h"},
 		{"observe", "--help"}, {"agentop", "observe", "--help"},
 		{"nono", "--help"}, {"nono", "-h"},
+		{"update", "--help"}, {"update", "-h"},
 		{"help"}, {"--help"}, {"-h"},
 		{"help", "run"}, {"help", "exec"}, {"help", "rm"}, {"help", "observe"},
-		{"help", "nono"},
+		{"help", "nono"}, {"help", "update"},
 		{"help", "--all"},
 	} {
 		if code := run(argv); code != 0 {
@@ -105,5 +106,30 @@ func TestHelpTopicAcceptsWhatTheUsageTextOffers(t *testing.T) {
 	}
 	if got := helpTopic("remove"); got != "rm" {
 		t.Errorf("helpTopic(remove) = %q, want rm", got)
+	}
+}
+
+// TestEveryCommandsOwnHelpMatchesItsHelpTopic.
+//
+// `<cmd> --help` and `help <cmd>` are two spellings of one question, and they answered
+// differently: `ca --help` and `observe --help` printed the whole 85-line overview while
+// `help ca` printed ten focused lines. That is the same shape as the bug that made
+// `rm --help` reply "unknown flag --help -- did you mean --help?" -- two literals in
+// different parts of the file, one of them wrong -- so it is held the same way.
+//
+// Compared by LENGTH rather than by content, because the point is not that the text is
+// identical but that one spelling does not dump the overview while the other narrows.
+func TestEveryCommandsOwnHelpMatchesItsHelpTopic(t *testing.T) {
+	overview := len(usageText())
+	for _, cmd := range subHelpOrder {
+		var focused strings.Builder
+		if !printSubHelp(&focused, cmd) {
+			t.Errorf("%q has no focused help", cmd)
+			continue
+		}
+		if focused.Len() >= overview {
+			t.Errorf("`help %s` is %d bytes and the full overview is %d: a focused help that is "+
+				"no shorter than the overview is not focused", cmd, focused.Len(), overview)
+		}
 	}
 }
