@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,37 @@ const (
 	SessionsName   = "sessions"
 	CostName       = "cost"
 	DescriptorName = "portable.json"
-	GitIgnoreName  = ".gitignore"
+	// UpdateStampName records when an update was last looked for, so `run` checks at
+	// most once a day instead of on every start. Inside the directory, like everything
+	// else this writes -- the one file of the update feature that is NOT beside the
+	// binary, and the reason the daily check itself needs no new approval.
+	UpdateStampName = "last-time-update-check"
+	// PrefsName is the built-in traffic viewer's settings file, inside the directory.
+	//
+	// Named for agentop because that is whose format it is, and prefixed with nothing
+	// clever: somebody who finds it should be able to guess what wrote it. It lives here
+	// rather than in internal/view because the ready banner names it too, and this
+	// package exists so that a name has exactly one spelling.
+	PrefsName = "agentop-prefs.yaml"
+	// PIDName holds the running server's process id, one line, nothing else.
+	//
+	// The descriptor already carries the PID, and this file is still worth having,
+	// because of where this runs. Inside a macOS seatbelt sandbox a process cannot see
+	// processes outside it: `ps` lists nothing while the ports are plainly bound, so
+	// "find the server and stop it" has no answer from the process table. Measured
+	// here -- an orphaned test server held 47800-47804 with `ps -A` showing not one
+	// cortex-portable, and the pid recorded on disk was the only way to reach it.
+	//
+	// A plain file rather than only the JSON field, because the thing a person needs at
+	// that moment is one command:
+	//
+	//	kill -INT "$(cat .cortex-portable/cortex-portable.pid)"
+	//
+	// Named cortex-portable.pid, not .pid: it is greppable, it says what it belongs to
+	// if it is ever seen on its own, and a second dotfile inside a dot-directory is a
+	// file people stop seeing.
+	PIDName       = "cortex-portable.pid"
+	GitIgnoreName = ".gitignore"
 )
 
 // The pinned loopback addresses.
@@ -97,6 +128,56 @@ func BundlePath(dir string) string   { return filepath.Join(TrustDir(dir), Bundl
 func SessionsDir(dir string) string  { return filepath.Join(dir, SessionsName) }
 func CostDir(dir string) string      { return filepath.Join(dir, CostName) }
 func DescriptorPath(d string) string { return filepath.Join(d, DescriptorName) }
+
+// UpdateStampPath is where the daily update check records its last attempt.
+func UpdateStampPath(d string) string { return filepath.Join(d, UpdateStampName) }
+
+// PIDPath is the running server's pid file.
+func PIDPath(d string) string { return filepath.Join(d, PIDName) }
+
+// WritePID records this process as the server for dir.
+func WritePID(dir string, pid int) error {
+	return os.WriteFile(PIDPath(dir), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+}
+
+// ReadPID returns the recorded pid, or 0 when there is none to read.
+//
+// A missing, empty or unparseable file reads as 0 rather than an error: every caller's
+// next question is "is something running?", and 0 answers it without a special case.
+func ReadPID(dir string) int {
+	b, err := os.ReadFile(PIDPath(dir))
+	if err != nil {
+		return 0
+	}
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+	if perr != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// RemovePID deletes the pid file, for a clean shutdown.
+//
+// Stale pid files are the standard failure of this pattern: a file naming a dead
+// process, or worse a pid the OS has since reused, is more misleading than no file at
+// all. So it is removed when the server stops normally, and every reader treats it as a
+// HINT to be checked rather than as proof -- see Running, which asks the port.
+func RemovePID(dir string) error {
+	err := os.Remove(PIDPath(dir))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// OldBinary is where the previous binary is kept when `run` updates itself in place.
+//
+// "<self>-old", not "<self>.old": this one is meant to be seen and run. A user who
+// updates and finds the new version misbehaving needs the old one to be obviously
+// present and obviously executable, and a dotted suffix reads as debris to be cleaned
+// up. (cortex-portable-updater keeps "<target>.old" for the opposite reason: it deletes
+// that copy once the new binary answers, so it is debris by design.)
+func OldBinary(self string) string { return self + "-old" }
 
 // SchemaVersion is the descriptor's format. A client that meets a newer one refuses
 // rather than guessing, because every field below is used to decide whether an

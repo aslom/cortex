@@ -23,6 +23,15 @@ func main() {
 		fmt.Printf("cortex-portable %s\n", v)
 		return
 	}
+	// `run` exists so the daily-update test can prove the HANDOFF: after `run` replaces
+	// its own binary it re-execs, and landing here -- with this version and these
+	// arguments -- is what shows that the new binary ran with the arguments the old one
+	// was given. Exiting 0 rather than serving keeps the test finite; a real server would
+	// bind five ports and block.
+	if len(os.Args) > 1 && os.Args[1] == "run" {
+		fmt.Printf("fakebin-handoff version=%s args=%v\n", v, os.Args[1:])
+		return
+	}
 	fmt.Fprintf(os.Stderr, "fakebin: only `version` is implemented\n")
 	os.Exit(2)
 }

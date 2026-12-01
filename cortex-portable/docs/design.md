@@ -670,6 +670,44 @@ What is still refused, unchanged: a non-empty directory with **no** usable descr
 Relaxing the path check must not relax the authorship check, and a test states exactly
 that.
 
+### 5.7 The pid file, and why the process table is not enough
+
+`<dir>/cortex-portable.pid` holds the running server's process id, one line.
+
+The descriptor already carries the PID, so this looks redundant. It is not, because of
+where this runs. **Inside a macOS seatbelt sandbox a process cannot see processes outside
+it**, so "find the server and stop it" has no answer from the process table. Measured
+here, while a server held all five ports:
+
+```
+$ ps -A -o pid,comm | grep cortex-portable
+(nothing)
+$ ps -p 93355
+operation not permitted
+$ cat .cortex-portable/cortex-portable.pid
+93355
+```
+
+An orphaned test server held 47800-47804 with `ps` showing not one cortex-portable, and
+the pid recorded on disk was the only way to reach it. The ports are pinned, so a stray
+server is not a cosmetic problem: it blocks the next start outright.
+
+| | |
+|---|---|
+| **Written** | by `WriteDescriptor`, from the same function and the same `os.Getpid()` as the descriptor's `PID` field. One place recording one fact, because two places are how they come to disagree — verified: both read 93355 |
+| **Removed** | on clean shutdown. A file naming a dead process, or worse a pid the OS has since reused, misleads more than no file does |
+| **Trusted** | as a hint, never as proof. `Running` asks the *port*, which is the only thing that answers "is something serving here?" |
+| **Named** | `cortex-portable.pid`, not `.pid`: greppable, says what it belongs to if seen on its own, and a second dotfile inside a dot-directory is a file people stop seeing |
+
+The ready banner prints the command, because the moment somebody needs this they are not
+in a position to go looking:
+
+```
+  From another shell, or a sandbox where ps cannot see this process:
+
+      kill -INT "$(cat /path/to/.cortex-portable/cortex-portable.pid)"
+```
+
 ## 6. The command surface
 
 Subcommands, not flags. Adding this to `cortex` would have meant a flag per job, because
@@ -974,6 +1012,102 @@ closure that §3.1 proves is write-free, and neither existing rule would notice 
 import-graph rule names `internal/live`, and the AST audit scans only clientenv's own
 files.
 
+### 6.8 Asking the program what it is and what it takes
+
+Two questions every CLI is asked, both of which this got wrong in a way that only shows up
+when somebody actually types it.
+
+**Version.** `--version` fell through to the subcommand split — which treats only a
+non-dash first argument as a command — and reached `run`, which rejected it as an unknown
+flag. The `version` subcommand worked and the flag did not, so the spelling most people
+try first was the broken one. Then `-V` was missing while `-v` worked.
+
+All four spellings now answer, in both binaries:
+
+| | |
+|---|---|
+| `--version` | universal, and the first thing most people try |
+| `-V` | the conventional short form |
+| `-v` | accepted too |
+| `version` | a subcommand, as `go`, `git` and `gh` also offer |
+
+`-V` is capital **for a reason**: Python (`-V`/`-VV`), curl, and every clap-based CLI
+(ripgrep, fd) use `-V` for version and leave `-v` for *verbose*. GNU coreutils goes
+further and gives version no short form at all, for the same reason. The tools that spend
+`-v` on version — node, docker — are ones with no verbose flag.
+
+Accepting both does spend `-v`, so verbosity, if ever wanted, gets `--verbose` with no
+short form, which is what coreutils does anyway. The trade is deliberate: a version query
+that fails is a worse outcome than a long-only verbose flag.
+
+Both binaries must answer the same spellings, and that is not cosmetic: `release.Executable`
+verifies a download by running `<binary> version`, and an updater that knew only
+`--version` failed that check, reported itself unrunnable, and blocked `--self-update`
+entirely (§7.6).
+
+**Help.** `--help`, `-h` and `help` all printed the same 85 lines — every command, every
+flag, the port table, the session API, the CA warning, the `PATH` note. That is a
+reasonable *overview* and a poor *answer* to "what flags does `run` take?", and on an
+80×24 terminal the command list scrolled off the top. `run --help` printed those same 85
+lines, so the one spelling that should narrow the output did nothing.
+
+And `rm --help` answered:
+
+```
+cortex-portable: rm: unknown flag --help -- did you mean --help?
+```
+
+It listed `--help` among its known flags and had no case for it. The two lists were
+separate literals in different parts of the file, which is how they came to disagree.
+
+| | |
+|---|---|
+| `--help`, `-h`, `help` | the command list, short enough to read |
+| `help COMMAND`, `COMMAND --help` | that command's synopsis, what it does, and its flags **with their arguments** |
+| `help --all` | the 85 lines, for when they are what you want |
+
+**One source of truth.** `cmdFlags` holds every subcommand's flags and is read by both the
+help and the unknown-flag error, so the two cannot disagree again. `flagHelp` is keyed by
+flag rather than by command, because `--dir` in `run` and in `rm` had better not diverge.
+A test asserts the behaviour rather than the map — every command accepting the `--help` it
+advertises — because a map agreeing with itself is not the property that matters.
+
+That test earned its keep immediately: it caught a **panic** on bare `help`, where
+`args[1:]` sliced a slice the dispatch had already sliced. A crash in the one command a
+confused user reaches for.
+
+**80 columns is tested against a long path.** The index first failed its own width test
+under `go test`, where the self path is the build cache's. That looked like a test
+artifact and was not: running the binary by absolute path is the *documented* way to use
+it from another shell, so a 64-character self is the common case, and two of them on one
+line wrapped. The test pins three widths, including a realistic absolute path.
+
+### 6.9 `export`, and what an empty one means
+
+`export` streams the archive's content-free records to stdout, and has no `--out` by
+design (§6.5). Two things about it were wrong and neither was the streaming.
+
+**The ready banner never mentioned it.** It listed `curl -s …/v1/export > records.ndjson`
+and `agentop export --endpoint … --out records.ndjson` — recommending a tool that is not
+installed over the command built into the binary printing the message. Both the ready
+banner and the stopped message now lead with `cortex-portable export`.
+
+**An empty export said nothing.** It printed zero bytes and exited 0, which is
+indistinguishable from a failure — and the first thing it is likely to be is the archive
+lag, since exporting right after making a request is the obvious thing to try.
+`clientenv.ExportLag`, a constant written to explain exactly this, was **referenced by
+nothing**. An empty export now names the filters it applied and prints that note.
+
+This also caught a misdiagnosis worth recording: one request, `export` → nothing, then
+`curl /v1/export` → three records, reported as a bug in `export`. It was not. The `curl`
+ran *after* the export attempts, by which time the archive had flushed; the lag is
+documented and was measured again here at about twenty seconds. *Comparing two
+observations taken at different times is not a comparison.*
+
+A `--session` naming nothing answers HTTP 400 rather than an empty 200, and a bare
+`HTTP 400` left the user guessing which of three flags was at fault. It now says which to
+check and how to list the real session ids.
+
 ## 7. Updating: how cortex does it, and `cortex-portable-updater`
 
 **Status: designed, not built.**
@@ -1028,28 +1162,137 @@ copying:
 | A release-candidate install moves **only forward** (`v0.10.0` over `v0.10.0-rc.1`, never back); a plain release follows Latest **in both directions** | The second half is deliberate: it lets maintainers *withdraw* a bad release and have machines come back |
 | A `dev` or `main-<sha>` build is **never** auto-updated | It has no version order against Latest and is usually ahead of it. Guessing would downgrade someone's working tree |
 
-### 7.2 Why a separate updater binary
+### 7.1.1 The daily check, built into `run`
+
+The common case needs no second binary and no flag to discover. `run` looks for a newer
+official release **at most once a day** and offers to install it.
+
+**Two windows, which are easy to confuse.**
+
+| | |
+|---|---|
+| **24 hours** | how often to LOOK. Recorded in `<dir>/last-time-update-check` |
+| **6 hours** | how old a RELEASE must be before it is offered, so nothing takes one in the window where it might still be withdrawn. Same number and same reason as the updater's `--min-age` and cortex's own `update.wait` |
+
+A release younger than six hours is not offered and the stamp is still written: it will be
+offered at the next day's check, by which time it has aged past the window.
+
+**What it does when approved**, and nothing happens without a printed plan and a yes:
+
+```
+An update is available: v0.10.4-portable.1 -> v0.10.5-portable.1
+
+This will, OUTSIDE the directory above and nowhere else:
+  download   …/cortex-portable_v0.10.5-portable.1_darwin_arm64.tar.gz
+  verify     against …/checksums.txt
+  replace    /path/to/cortex-portable
+  keep       /path/to/cortex-portable-old   (the version you have now, still runnable)
+  restart    this command, with the same arguments, using the new binary
+
+The directory is untouched either way. Declining is remembered for a day.
+
+Update and restart? [y/N]
+```
+
+**This widens "writes only one directory", and the widening is the point to argue about.**
+The stamp is inside the directory, so the *check* writes nothing new. The *install* does
+not: it replaces the binary and keeps the old one beside it, both outside. That is handled
+the way the directory is — a printed plan and an explicit yes — plus two hard rules:
+
+- **`--yes` does not approve it.** `--yes` approves the *directory listing*. A CI job that
+  said yes to creating a directory did not say yes to its own executable being replaced,
+  so an unattended run prints a one-line note and installs nothing. `run --yes` in CI
+  swapping its own binary is exactly the surprise worth refusing.
+- **`--no-update-check`** turns the whole thing off, including the network request —
+  somebody who passes it is often on a machine that should not be talking to GitHub at
+  all. It is recorded in `LaunchArgs`, so a restart keeps it off.
+
+**`-old`, not `.old`.** This copy is meant to be seen and run: a user whose new version
+misbehaves needs the old one obviously present and obviously executable, and a dotted
+suffix reads as debris. (The updater keeps `<target>.old` for the opposite reason — it
+deletes that copy once the new binary answers, so it *is* debris by design.)
+
+**Where it sits, and why that is the whole design.** Between setup and serve:
+
+- *after* setup, because the stamp that rate-limits it lives in the directory, so the
+  directory must exist and be ours;
+- *before* serve, because serve binds five ports and blocks. Replacing the binary under a
+  running server would mean stopping listeners, draining sessions and racing the pinned
+  ports on the way back up — which is precisely what `cortex-portable-updater --restart`
+  already does, with a PID file, for the case where somebody *else* is the running server.
+  Doing it before anything is bound makes the restart a plain `exec` with nothing to unwind.
+
+**The restart is `syscall.Exec`, not a child process.** It replaces the process image, so
+there is one PID throughout, the terminal and signal handling carry over untouched, and
+the shell keeps waiting on the same job. For a foreground server started by hand — how
+this is meant to be run — that is the difference between a restart nobody notices and one
+that leaves Ctrl-C going to the wrong process. The arguments replayed are `os.Args`, not
+the descriptor's `LaunchArgs`: "the same arguments" means literally the ones this process
+was given, including `--yes`, which the descriptor deliberately omits but which on a
+restart has already been answered.
+
+**The stamp is written BEFORE the network request, and that ordering is load-bearing.**
+After an update this process re-execs and the new process reaches this same check. A stamp
+written only on success would be absent there, so a **declined** update would loop: offer,
+decline, restart, offer. Writing it first makes the second pass skip whatever happened, and
+also stops a machine with no network from making the request on every single start.
+`TestMaybeOffer_WritesTheStampBeforeOfferingAnything` reads the stamp from inside the
+resolver to assert it.
+
+**Every failure is non-fatal.** An update check must never be the reason a server does not
+start: a failed resolution is one line and the server comes up. The policy itself is a
+pure function, `decideOffer`, of (installed, available, published, now, minAge,
+unattended) — pure because every branch is a rule somebody will want to argue about, and
+an argument about a rule is only possible if the rule can be read and tested without a
+network, a clock or a filesystem.
+
+**A wart this surfaced, named rather than hidden.** `--yes` answers two different
+questions: approve this directory, and (by making the run unattended) decline the update.
+That conflation is why the end-to-end test cannot reach an interactive update on a *fresh*
+directory at all — `live.Setup` requires a real terminal for the directory question, and a
+pipe is not one. The test works around it by creating the directory in a first run and
+reusing it, which is also the realistic shape, since a daily check by definition happens
+to a directory that already exists. Splitting the two approvals is the obvious fix and is
+not done here.
+
+### 7.2 Why a separate updater binary STILL exists
 
 A portable binary needs no updater: you download a new one and run it. The updater exists
 for when that is tedious — a repeated or unattended workflow — and it is **optional**,
 which keeps the "one binary" claim intact for anybody who does not want it.
 
-Given that, why not `cortex-portable update` in-process? It is possible: `rename(2)` over a
-running executable works on Unix (the inode survives; what fails is *writing into* it,
-`ETXTBSY` on Linux), and a process can `exec` its own replacement. Two things argue for a
-separate program anyway:
+**This section used to argue that updating in-process was the wrong shape.** The common
+case now does exactly that (§7.1.1), so here is what the argument got right and what it
+got wrong — it is a better record than a quietly deleted paragraph.
+
+The two objections were:
 
 1. **A serving process cannot replace-and-restart itself without a gap.** It holds the five
    ports, so it must stop listening before the new one can bind — and once it has exited it
-   cannot report that the restart failed. An outside process holds the whole sequence and
-   can say which step broke.
+   cannot report that the restart failed.
 2. **It keeps a network download path out of the binary that promises not to write.**
-   `cortex-portable` fetches nothing and writes one directory; the updater fetches over the
-   network and replaces a binary on your `PATH`. Those are different contracts, and a
-   reader should not have to work out which one applies.
 
-`cortex-portable update` can be added later as a thin wrapper that `exec`s the updater when
-it is present. What it must not become is a second implementation.
+Objection 1 was **correct and still is**, and it is the reason §7.1.1 puts the check
+*before* `Serve` rather than teaching a running server to swap itself. What the objection
+missed is that a start is not a serving process yet: at that point nothing is bound, so
+there is no gap to cover and no listeners to unwind. The restart becomes a plain `exec`.
+Replacing the binary of an *already serving* instance — the case the objection actually
+describes — is still the updater's job, with `--restart` and a PID file.
+
+Objection 2 was **the weaker one**, and `--no-update-check` plus "the install needs its own
+yes" is a cheaper answer than a second binary. What survives of it is honesty about scope:
+the daily check does fetch over the network and does replace a file outside the directory,
+and §7.1.1 says so where the behaviour is described.
+
+So the updater is now for what the daily check deliberately does not do:
+
+| | |
+|---|---|
+| `--restart` | replace and restart an instance that is **already serving**, via its PID file |
+| `--target PATH` | update a binary somewhere else entirely |
+| `--ref TAG` | an older release — the one way to move backwards |
+| `--self-update` | update the updater itself |
+| unattended | `--latest --yes` in CI, which `run` refuses to do to its own binary |
 
 **Its contract differs, and this says so rather than implying the inherited one:** the
 updater writes *outside* any portable directory — that is its purpose — so §5's guarantee
@@ -1060,6 +1303,7 @@ staging directory it deletes.
 
 ```sh
 cortex-portable-updater                      # update ./cortex-portable in place
+cortex-portable-updater --latest --yes       # the newest official release, unattended
 cortex-portable-updater --restart            # ...and restart it where it was running
 cortex-portable-updater --check              # report only; change nothing
 cortex-portable-updater --ref v0.2.0         # a specific release, including an older one
@@ -1070,23 +1314,101 @@ cortex-portable-updater --target ~/bin/cortex-portable --yes
 |---|---|
 | `--target PATH` | the binary to replace. Default `./cortex-portable`, then the one on `PATH` if the working directory has none |
 | `--check` | resolve, compare, print, exit. **0** when current, **10** when an update is available, so a script branches on the code rather than parsing text |
+| `--latest` | the newest official release, whatever is installed now. Takes no value, which is the point — see §7.3.1. Keeps the age wait, unlike `--ref` |
 | `--ref TAG` | install this release. The one way to move **backwards**, and it skips the age wait |
 | `--restart` | after replacing, stop a running instance and start the new binary in the same directory (§7.4) |
 | `--yes` | do not ask. The listing still prints, as everywhere in this project |
 | `--min-age D` | override the 6-hour wait; `0` disables it |
 | `--keep-backup` | leave `<target>.old` in place instead of deleting it after a successful start |
+| `--version`, `-V`, `-v`, `version` | all four, for the reason in §6.8 |
 
 Inherited from §7.1, deliberately and for the reasons given there: two-source version
 resolution with the shape check, `checksums.txt` verification with `shasum` preferred,
 staging-then-placing with verification before anything is touched, the `noexec` `TMPDIR`
-fallback, the ≥6-hour age rule, the refusal to move a `dev`/`main-<sha>` build without
-`--ref`, OS/arch detection, printing what it will do and asking once, and rollback on
-failure.
+fallback, the ≥6-hour age rule, OS/arch detection, printing what it will do and asking
+once, and rollback on failure.
+
+**Not** inherited: the installer's refusal to move a `dev`/`main-<sha>` build. That was
+copied here and was wrong as a default — §7.3.1.
 
 Dropped, because there is nothing here for them to act on: service units, `~/.local/bin`,
 `PATH` modification, agent configuration, the port preflight (the running instance already
 holds the ports, and `--restart` is what deals with that), and anything touching
 `~/.cortex`.
+
+### 7.3.1 A `dev` build asks; it is not refused
+
+**The behaviour.** The bare command — the one people actually run — resolves the newest
+official release and updates to it. When the installed version can be ordered against
+that release and is older, it updates. When it is a `dev` or `main-<sha>` build, which has
+no position in the version sequence, it **asks**, having first disclosed what it cannot
+prove.
+
+**What this replaced, and why each attempt was wrong.** A dev build cannot be compared to
+a release, so the first version copied the installer's refusal:
+
+```
+the installed version cannot be ordered against the release (a dev or main build),
+so this will not decide for you. Pass --ref to install a specific release.
+```
+
+It named no version, while having printed the release two lines above. The reader had to
+go and look up something the program was holding. Fixed by naming it — which left the
+reader copying a string back to the program that printed it. Fixed again by adding
+`--latest`, so no string needs copying. All three still refused by default, and that is
+the part that was wrong: **a dev build is the case where somebody most wants to land on a
+release, and refusing is the least useful response to it.**
+
+The original caution was sound, though — a build from `main` can be newer than the newest
+release, so installing may be a downgrade. So it becomes a **disclosure and a question**
+rather than a refusal:
+
+```
+dev has no position in the version sequence, so this cannot tell whether
+v0.10.4-portable.4 is newer or older than what you have. If yours is a build from main,
+this is a DOWNGRADE to the newest official release.
+
+This will:
+  release    portable-v0.10.4-portable.4   (the newest official release)
+  published  14h0m0s ago
+  download   …
+Proceed? [y/N]
+```
+
+**`--latest` is not `--ref` with the version filled in.** `--ref` is a deliberate choice
+of a *specific* release and skips the age wait with it. `--latest` chooses no particular
+release, so the wait still applies. Passing both is a usage error (exit 2) rather than a
+silent preference, since a command carrying both has not said which it means.
+
+**`--check` reports exit 10, not 0.** A script asking "is there an update?" was told `0`
+— *current* — for a dev build, which was simply false. It now answers 10 with the caveat
+printed beside it.
+
+**"Attended" is observed, not detected.** The age wait is skipped when the run is about to
+ask a human, so the honest question is whether anybody is there. The first implementation
+guessed with `os.Stdin.Stat()` and `os.ModeCharDevice`, and **that cannot work**:
+`/dev/null` is a character device too, so `Stat` cannot tell it from a terminal — measured,
+`updater < /dev/null` printed the plan and asked. Only an `ioctl` can, and that is a
+dependency this module does not have (`go mod tidy -diff` is a CI gate).
+
+So nothing is detected. `ask()` reports whether an answer **arrived** as well as what it
+was, which needs no device test and is right for pipes, closed stdin and `/dev/null`
+alike:
+
+| stdin | outcome | exit |
+|---|---|---|
+| a human types `y` | installs | 0 |
+| a human types anything else | `not approved; nothing was changed` | 0 |
+| EOF — pipe, cron, `< /dev/null` | `nobody answered` + the `--latest --yes` command | **1** |
+
+The third row used to be the second: EOF read as "no", printing *not approved* with exit
+0, as though somebody had considered the plan and declined it. Safe, but untrue, and a
+script could not tell it from a real decline.
+
+**Verified end to end** against real GitHub, on a throwaway copy reporting `dev`: `--check`
+→ exit 10; `< /dev/null` → exit 1 with the unattended command; `n` → declined, exit 0;
+`y` → downloaded, checksum verified, replaced, `dev` → `v0.10.4-portable.4`, and `--check`
+afterwards → *already up to date*, exit 0.
 
 ### 7.4 Replacing a running instance, and why the PID alone is not enough
 

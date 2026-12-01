@@ -92,6 +92,14 @@ func Export(t *Target, opt ExportOptions, w io.Writer) error {
 		return fmt.Errorf("%s has no session archive, so there are no records to export. "+
 			"session.archive in %s/%s must name a directory", livenames.SessionAPIURL(),
 			t.Dir, livenames.ConfigName)
+	case http.StatusBadRequest:
+		// The archive rejects a filter it cannot parse, and a bare "HTTP 400" leaves the
+		// user guessing which of their three flags it objected to. Measured: a --session
+		// naming no existing session answers 400, not an empty 200.
+		return fmt.Errorf("the archive rejected these filters (HTTP 400). Check --since, which takes "+
+			"a duration like 24h or a day count like 7d, and --session, which takes a session id that "+
+			"exists.\n\n  The ids currently recorded:\n      curl -s %s/v1/sessions\n",
+			livenames.SessionAPIURL())
 	default:
 		return fmt.Errorf("%s answered HTTP %d", u, resp.StatusCode)
 	}

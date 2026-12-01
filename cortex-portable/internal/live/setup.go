@@ -321,6 +321,12 @@ func WriteDescriptor(dir, version string, launchArgs ...string) error {
 		StatsAdr:    livenames.StatsAddr,
 		HealthAdr:   livenames.HealthAddr,
 	}
+	// Written here, from the same function and the same os.Getpid(), so the pid file and
+	// the descriptor's PID field cannot disagree. Two places recording the same fact is
+	// how they come to differ.
+	if err := livenames.WritePID(dir, d.PID); err != nil {
+		return fmt.Errorf("recording the process id in %s: %w", livenames.PIDPath(dir), err)
+	}
 	if old, err := livenames.LoadDescriptor(dir); err == nil {
 		d.OriginalDir = old.Origin()
 		// Keep what the last run recorded when this one was given none: a restart with

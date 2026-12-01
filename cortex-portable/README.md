@@ -172,6 +172,58 @@ cortex-portable ca > ca.crt            # the embedded CA; your shell does the wr
 eval "$(cortex-portable env --ca-file ./ca.crt)"
 ```
 
+### Keeping it up to date
+
+`run` looks for a newer official release at most once a day, and offers it:
+
+```
+An update is available: v0.10.4-portable.1 -> v0.10.5-portable.1
+
+This will, OUTSIDE the directory above and nowhere else:
+  download   …   verify   …
+  replace    /path/to/cortex-portable
+  keep       /path/to/cortex-portable-old   (the version you have now, still runnable)
+  restart    this command, with the same arguments, using the new binary
+
+Update and restart? [y/N]
+```
+
+Say yes and it downloads, checks the release's SHA-256, swaps itself, keeps the previous
+binary as `cortex-portable-old`, and restarts with the arguments you gave it. Say no and
+it is not asked again for a day. Either way the directory is untouched.
+
+Two things it will not do:
+
+- **It never updates unattended.** `--yes` approves the *directory listing*, not replacing
+  your binary, so `run --yes` prints a one-line note and installs nothing.
+- **It never offers a release less than 6 hours old**, so nothing takes a release that
+  might still be withdrawn.
+
+`--no-update-check` switches it off completely, including the network request.
+
+For anything beyond that — updating a binary somewhere else, restarting an instance that
+is already running, or installing a specific or older release — use the updater:
+
+```sh
+./cortex-portable-updater                 # ask about the newest release
+./cortex-portable-updater --latest --yes  # the newest, unattended
+./cortex-portable-updater --check         # exit 0 current, 10 update available
+./cortex-portable-updater --restart       # ...and restart the running instance
+./cortex-portable-updater --ref v0.10.4-portable.1 --yes   # a specific one
+```
+
+### Stopping it from another shell
+
+Ctrl-C works where you started it. From anywhere else, use the pid file:
+
+```sh
+kill -INT "$(cat .cortex-portable/cortex-portable.pid)"
+```
+
+This matters more than it looks: inside a macOS sandbox, `ps` cannot see processes outside
+it, so the process table may show nothing at all while the ports are plainly in use. The
+pid file is the answer. It is removed when the server stops cleanly.
+
 ### 3. See what it recorded
 
 ```sh

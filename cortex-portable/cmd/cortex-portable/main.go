@@ -11,10 +11,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/aslom/cortex-portable/internal/childca"
 	"github.com/aslom/cortex-portable/internal/clientenv"
@@ -57,7 +59,7 @@ Usage:
   @SELF@ ca                                      the embedded bridge CA, to stdout
   @SELF@ agentop observe [--endpoint URL]        agentop's traffic viewer, built in
   @SELF@ rm  [--dir DIR] [--yes]           delete the directory
-  @SELF@ version
+  @SELF@ version                                 also --version, -V or -v
 
 run writes ONE directory, ./`+livenames.DirName+`/, after printing every path it will
 create and asking. It listens on 127.0.0.1 only, on `+livenames.ForwardProxyAddr+` and four
@@ -134,13 +136,31 @@ func run(args []string) int {
 	// split only treats a non-dash first argument as a command -- so `--version` fell
 	// through to `run`, which rejected it as an unknown flag. The `version` subcommand
 	// worked and the flag did not, which is the spelling most people try first.
+	//
+	// All four spellings work, because asking a program its version is the one question
+	// that should never itself fail:
+	//
+	//	--version   universal, and the first thing most people try
+	//	-V          the conventional short form. Capital for a reason: Python, curl and
+	//	            every clap-based CLI use -V for version and leave -v for verbose
+	//	-v          accepted too, because node and docker spell it this way and plenty of
+	//	            people have the habit
+	//	version     a subcommand, as go, git and gh also offer
+	//
+	// Accepting both -v and -V does spend -v, so verbosity, if it is ever wanted, gets
+	// `--verbose` with no short form -- which is what GNU coreutils does anyway. That
+	// trade is deliberate: a version query that fails is a worse outcome than a long-only
+	// verbose flag.
 	if len(args) == 1 {
 		switch args[0] {
-		case "--version", "-v":
+		case "--version", "-V", "-v":
 			printVersion(os.Stdout)
 			return 0
 		case "-h", "--help":
-			fmt.Print(usageText())
+			// The concise index, not the 85-line text. Someone typing --help wants to
+			// know what the commands and flags ARE; the full text is an overview, and it
+			// scrolled the list off the top of the terminal. `help --all` still has it.
+			printHelpIndex(os.Stdout)
 			return 0
 		}
 	}
@@ -165,21 +185,37 @@ func run(args []string) int {
 		// `agentop observe` is the spelling people will type, because it is agentop's.
 		// This shorter one works too rather than being a usage error.
 		return cmdObserve(args)
+	case "nono":
+		return cmdNono(args)
 	case "rm", "remove":
 		return cmdRm(args)
-	case "version", "--version", "-v":
+	case "version", "--version", "-V", "-v":
 		printVersion(os.Stdout)
 		return 0
 	case "help", "-h", "--help":
-		fmt.Print(usageText())
+		// args is already the tail: the dispatch above did `cmd, args = args[0], args[1:]`.
+		// Slicing again panicked on a bare `help`, which the help test caught on its first
+		// run -- a crash in the one command a confused user reaches for.
+		rest := args
+		switch {
+		case len(rest) == 0:
+			printHelpIndex(os.Stdout)
+		case rest[0] == "--all" || rest[0] == "all":
+			fmt.Print(usageText())
+		case printSubHelp(os.Stdout, helpTopic(rest[0])):
+			// printed
+		default:
+			fmt.Fprintf(os.Stderr, "cortex-portable: no help for %q.\n\n", rest[0])
+			printHelpIndex(os.Stderr)
+			return 2
+		}
 		return 0
 	default:
 		// A mistyped COMMAND still prints the usage, because the command list is short
 		// and is the thing a reader needs; a mistyped FLAG does not, because the flag
 		// list is long and buries the error.
 		fmt.Fprintf(os.Stderr, "cortex-portable: %s\n\n%s",
-			cliflags.Suggest(cmd, []string{"run", "env", "exec", "export", "agentop",
-				"observe", "rm", "version", "help"}), usageText())
+			cliflags.Suggest(cmd, knownCommands()), helpIndexString())
 		return 2
 	}
 }
@@ -224,12 +260,13 @@ func cmdRun(args []string) int {
 				return usageErr("--bridge-port takes a port number, got " + v)
 			}
 			opt.BridgePorts = append(opt.BridgePorts, n)
+		case a == "--no-update-check":
+			opt.NoUpdateCheck = true
 		case a == "-h" || a == "--help":
-			fmt.Print(usageText())
+			printSubHelp(os.Stdout, "run")
 			return 0
 		default:
-			return flagErr("run", a, []string{"--dir", "--yes", "--upstream-ca",
-				"--bridge-port", "--help"})
+			return flagErr("run", a, cmdFlags["run"])
 		}
 	}
 	// Recorded in the descriptor so an updater's --restart reproduces this server
@@ -238,6 +275,8 @@ func cmdRun(args []string) int {
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--yes" || a == "-y":
+		case a == "--no-update-check":
+			opt.LaunchArgs = append(opt.LaunchArgs, a)
 		case a == "--dir" || a == "--upstream-ca" || a == "--bridge-port":
 			if i+1 < len(args) {
 				opt.LaunchArgs = append(opt.LaunchArgs, a, args[i+1])
@@ -272,10 +311,57 @@ func cmdRun(args []string) int {
 		}
 		return fail(err)
 	}
+	// The daily update check sits HERE, between setup and serve, and the position is the
+	// design:
+	//
+	//   - after setup, because the stamp that rate-limits it lives in the directory, so
+	//     the directory has to exist and be ours;
+	//   - before serve, because serve binds five ports and blocks. Replacing the binary
+	//     under a running server and restarting it would mean stopping listeners,
+	//     draining sessions and racing the ports on the way back up -- all of which
+	//     cortex-portable-updater --restart already does, with a PID file, for the case
+	//     where somebody ELSE is the running server. Doing the update before anything is
+	//     bound makes the restart a plain exec with nothing to unwind.
+	if restart, rerr := live.MaybeOffer(dir, opt, os.Stdout, os.Stdin); rerr != nil {
+		return fail(rerr)
+	} else if restart != nil {
+		fmt.Print(restart.RestartNote())
+		return reexec(restart.Self)
+	}
 	if err := live.Serve(dir, opt, os.Stdout); err != nil {
 		return fail(err)
 	}
 	return 0
+}
+
+// reexec hands this process over to the binary that just replaced it.
+//
+// syscall.Exec, not a child process: it REPLACES this process image, so there is one PID
+// throughout, the terminal and signal handling carry over untouched, and the shell that
+// ran `cortex-portable run` keeps waiting on the same job rather than on a parent that
+// has to babysit a child and forward its signals. For a foreground server started by
+// hand -- which is how this is meant to be run -- that is the difference between a
+// restart the user never notices and one that leaves them with Ctrl-C going to the wrong
+// process.
+//
+// It is reached only after the update succeeded and before any port is bound, so there
+// is nothing to close and nothing to drain.
+func reexec(self string) int {
+	// os.Args, not the reconstructed LaunchArgs: "the same arguments" means literally the
+	// ones this process was given, including any the descriptor deliberately omits (--yes
+	// is not recorded there, because approval is not a property of the instance -- but on
+	// a restart the user HAS already approved, and dropping it would stop to ask again).
+	argv := make([]string, len(os.Args))
+	copy(argv, os.Args)
+	argv[0] = self
+	if err := syscall.Exec(self, argv, os.Environ()); err != nil {
+		// Exec only returns on failure. The new binary is in place, so the recovery is to
+		// run it again rather than anything clever.
+		fmt.Fprintf(os.Stderr, "cortex-portable: the update is installed but handing over to it "+
+			"failed: %v\n\n  Run it again:\n      %s\n", err, strings.Join(argv, " "))
+		return 1
+	}
+	return 0 // unreachable
 }
 
 func cmdEnv(args []string) int {
@@ -363,7 +449,7 @@ func cmdCA(args []string) int {
 			fmt.Print(usageText())
 			return 0
 		default:
-			return flagErr("ca", a, []string{"--help"})
+			return flagErr("ca", a, cmdFlags["ca"])
 		}
 	}
 	pem, err := embedca.CertPEM()
@@ -411,11 +497,10 @@ func cmdExport(args []string) int {
 				"      " + livenames.SelfShort() + " export > records.ndjson\n" +
 				"      " + livenames.SelfShort() + " export --since 24h | gzip > records.ndjson.gz")
 		case a == "-h" || a == "--help":
-			fmt.Print(usageText())
+			printSubHelp(os.Stdout, "export")
 			return 0
 		default:
-			return flagErr("export", a, []string{"--since", "--session",
-				"--with-tool-calls", "--help"})
+			return flagErr("export", a, cmdFlags["export"])
 		}
 	}
 	t, err := clientenv.Find(mustCwd(), homeDir())
@@ -423,11 +508,44 @@ func cmdExport(args []string) int {
 		fmt.Fprintf(os.Stderr, "cortex-portable: %v\n", err)
 		return 1
 	}
-	if err := clientenv.Export(t, opt, os.Stdout); err != nil {
+	// Counted, so an empty export can say WHY it is empty.
+	//
+	// Without this the command printed nothing and exited 0, which is indistinguishable
+	// from a failure -- and the first thing it is likely to be is the archive lag, since
+	// exporting right after making a request is the obvious thing to try. clientenv
+	// carried the explanation as an unused constant the whole time; the note existed and
+	// nothing printed it. (Verified by making one request and exporting immediately: zero
+	// records, then three about twenty seconds later.)
+	counted := &countingWriter{w: os.Stdout}
+	if err := clientenv.Export(t, opt, counted); err != nil {
 		fmt.Fprintf(os.Stderr, "cortex-portable: %v\n", err)
 		return 1
 	}
+	if counted.n == 0 {
+		fmt.Fprintf(os.Stderr, "no records matched")
+		if opt.Since != "" {
+			fmt.Fprintf(os.Stderr, " --since %s", opt.Since)
+		}
+		if len(opt.Sessions) > 0 {
+			fmt.Fprintf(os.Stderr, " --session %s", strings.Join(opt.Sessions, " --session "))
+		}
+		fmt.Fprintf(os.Stderr, ".\n%s\n", clientenv.ExportLag)
+	}
 	return 0
+}
+
+// countingWriter counts what passed through, so the caller can tell "nothing to export"
+// from "exported nothing". It deliberately does not buffer: export streams an archive
+// that can be large, and holding it to count it would defeat that.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // cmdAgentop dispatches the agentop subcommands this binary carries.
@@ -497,7 +615,7 @@ func cmdObserve(args []string) int {
 			fmt.Print(usageText())
 			return 0
 		default:
-			return flagErr("observe", a, []string{"--endpoint", "--no-save-prefs", "--help"})
+			return flagErr("observe", a, cmdFlags["observe"])
 		}
 	}
 	// Find the portable directory for the preferences file. A failure is not fatal:
@@ -532,8 +650,14 @@ func cmdRm(args []string) int {
 			opt.Dir = args[i]
 		case strings.HasPrefix(a, "--dir="):
 			opt.Dir = strings.TrimPrefix(a, "--dir=")
+		case a == "-h" || a == "--help":
+			// This case was MISSING while --help sat in the known-flag list below, so
+			// `rm --help` answered "unknown flag --help -- did you mean --help?". The
+			// lists are now one map, which is what stops that recurring.
+			printSubHelp(os.Stdout, "rm")
+			return 0
 		default:
-			return flagErr("rm", a, []string{"--dir", "--yes", "--help"})
+			return flagErr("rm", a, cmdFlags["rm"])
 		}
 	}
 	err := live.Remove(opt, mustCwd(), homeDir(), os.Stdout, os.Stdin)
@@ -608,7 +732,14 @@ func parseClientFlags(args []string, allowFormat bool) (agent clientenv.Agent, f
 			}
 			bundleFile = v
 		case a == "-h" || a == "--help":
-			fmt.Print(usageText())
+			// allowFormat is what distinguishes the two callers, so it also picks which
+			// help to show: --format is env-only, and showing it under `exec --help`
+			// would advertise a flag exec rejects.
+			if allowFormat {
+				printSubHelp(os.Stdout, "env")
+			} else {
+				printSubHelp(os.Stdout, "exec")
+			}
 			return "", "", nil, 0
 		default:
 			// Not a flag we know and not after --: for exec this is the command the

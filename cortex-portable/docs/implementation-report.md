@@ -494,6 +494,113 @@ over `clientenv` would **not** catch materialising moving into it, because
 (`TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath`), mutation-checked by
 pointing the rule at a package `clientenv` really does import and confirming it fails.
 
+### l. Three CLI questions, each broken in the spelling people try first
+
+Not one bug but a class, and the class is the finding: **the path a developer uses is not
+the path a user takes, so the obvious spellings are the untested ones.** All three of these
+were found by the user typing them, not by any test.
+
+| typed | what happened |
+|---|---|
+| `cortex-portable --version` | `run: unknown flag --version` — the `version` subcommand worked, the flag reached `run` |
+| `cortex-portable -V` | unknown flag, while `-v` worked |
+| `cortex-portable rm --help` | **`unknown flag --help -- did you mean --help?`** |
+| `cortex-portable run --help` | the full 85-line overview, identical to `--help` |
+| `cortex-portable export` | documented nowhere in the ready banner, which recommended `agentop export` instead |
+
+The `rm --help` one is the sharpest: `--help` was in its known-flag list and had no case in
+its parser, so it rejected a flag its own error message advertised. Two separate literals
+in different parts of one file. They are one map now, read by both the help and the error.
+
+On `-V`: Python (`-V`/`-VV`), curl and every clap-based CLI use `-V` for version and leave
+`-v` for *verbose*; GNU coreutils gives version no short form at all for the same reason.
+All four spellings now answer in both binaries — and that is not cosmetic, because
+`release.Executable` verifies a download by running `<binary> version`, which is how an
+updater that knew only `--version` once declared itself unrunnable and blocked
+`--self-update`.
+
+**The test for it caught a panic on its first run**: bare `help` did `args[1:]` on a slice
+the dispatch had already sliced. A crash in the one command a confused user reaches for.
+
+**And the 80-column test failed for the right reason.** It first failed under `go test`,
+where the self path is the build cache's — which looked like a test artifact and was not:
+running the binary by absolute path is the *documented* way to use it from another shell,
+so a 64-character self is the common case, and two of them on one line wrapped.
+
+### m. "The client must read the server's trust files" — and `/dev/fd` could not fix it
+
+Covered in finding k; recorded here as the second half, because the mechanism that failed
+is the reusable lesson. An unlinked temp file passed as `/dev/fd/N` leaves nothing in any
+directory and dies with the process — and on macOS it **shares the parent's file offset**,
+so a child's second read returns zero bytes and its trust store is silently empty. A
+loader that reads once works; one that reads twice fails every verification with no useful
+error. Shipping it would have produced "TLS sometimes fails", chased for days.
+
+`os.CreateTemp` + `defer Remove` is dull and correct. `TestTheFileCanBeReadMoreThanOnce` is
+named after the failure and would pass trivially on any correct implementation — which is
+the point: it fails on the clever one.
+
+### n. A refusal is a poor default, three rewrites in
+
+`cortex-portable-updater` on a `dev` build refused to act, because a dev version cannot be
+ordered against a release. The message was rewritten twice — first to name the version it
+already knew, then to offer `--latest` so no string needed copying — and all three versions
+still **refused by default**. The user's correction was the whole diagnosis: *make it always
+want to update to the latest official version; if the current version is dev then ask, but
+provide the option to do it.*
+
+A dev build is the case where somebody most wants to land on a release. The original
+caution was sound — a build from `main` can be newer, so installing may be a downgrade — so
+it became a **disclosure and a question**, not a refusal. `--check` now answers exit 10
+rather than 0, which was simply false for a dev build.
+
+**And "is anybody there?" cannot be detected by `Stat`.** The first version guessed with
+`os.Stdin.Stat()` and `os.ModeCharDevice`. Measured: `updater < /dev/null` printed the plan
+and asked, because **`/dev/null` is a character device too**. Only an `ioctl` distinguishes
+them, and that is a dependency this module does not have. So nothing is detected — `ask()`
+reports whether an answer *arrived*, which needs no device test and is right for pipes,
+closed stdin and `/dev/null` alike. EOF had been read as "no", printing *not approved* with
+exit 0, as though somebody had considered the plan and declined it.
+
+### o. `ps` is blind in a seatbelt sandbox, so the pid belongs on disk
+
+The user's observation, and it was already biting this session. An orphaned test server
+held 47800-47804 while `ps -A | grep cortex-portable` printed **nothing** and `ps -p <pid>`
+answered *operation not permitted*. The ports are pinned, so a stray server is not
+cosmetic: it blocked the next start, and it failed a neighbouring test with "something is
+already listening".
+
+The pid in `portable.json` was the only way to reach it. `<dir>/cortex-portable.pid` makes
+that one command — `kill -INT "$(cat …)"` — printed in the ready banner, since the moment
+somebody needs it they are not in a position to go looking. Written by `WriteDescriptor`
+from the same `os.Getpid()` as the descriptor field (verified: both read 93355), removed on
+clean shutdown, and trusted as a hint rather than proof — `Running` asks the port.
+
+### p. My test leaked a daemon, and the harness hid two measurements from me
+
+Three process-level mistakes in one feature, all mine.
+
+1. **A test that hung for the full timeout and left a server running.** The unattended case
+   calls `CombinedOutput()` on a process that goes on to serve. I had written the comment
+   *"it is killed once the note has been seen"* and never killed it. It then failed the
+   other test in the file. Now it reads until the note and signals; `stop()` waits for the
+   ports to be released, because with pinned ports a test that moves on early breaks its
+   neighbour.
+2. **`$?` after a pipe reads the pipe's status.** Reported exit codes that were `tail`'s.
+   Third time in this project.
+3. **zsh does not word-split unquoted expansions.** `$U $args` passed `"--latest --check"`
+   as one argument, so I measured exit 2 — a usage error — and briefly believed `--check`
+   was broken.
+
+The pattern across all three: *the harness is part of the measurement.* A reading taken
+through a pipe, a shell idiom borrowed from bash, or a comment describing cleanup that the
+code does not do, all produce confident numbers about something other than the thing under
+test.
+
+A fourth, same shape: I called `export` broken when it printed nothing, having compared it
+against a `curl` that ran **after** it, once the archive had flushed. *Two observations
+taken at different times are not a comparison.*
+
 ## 7. Known limitations of this verification
 
 Stated so nothing here is read as stronger than it is.

@@ -46,9 +46,10 @@ import (
 
 // PrefsName is the viewer's settings file, inside the portable directory.
 //
-// Named for agentop because that is whose format it is, and prefixed with nothing
-// clever: somebody who finds it should be able to guess what wrote it.
-const PrefsName = "agentop-prefs.yaml"
+// An alias: the name itself lives in internal/livenames, because the ready banner names
+// this file too and a name with two spellings is a name that will eventually disagree
+// with itself.
+const PrefsName = livenames.PrefsName
 
 // Options are what `agentop observe` was asked for.
 type Options struct {

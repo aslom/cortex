@@ -77,3 +77,22 @@ func TestVersionFlagAndSubcommand(t *testing.T) {
 		}
 	}
 }
+
+// TestEveryVersionSpellingWorks pins all four, because this has now broken twice in two
+// different ways and both times on the spelling the user reached for first.
+//
+// `--version` fell through to `run` and was rejected as an unknown flag while the
+// `version` subcommand worked. Then `-V` -- the conventional short form, the one Python,
+// curl and every clap-based CLI use -- was missing while `-v` worked.
+//
+// Asking a program its version is the one question that must never itself fail, so the
+// set is pinned rather than left to whichever branch happens to be reached. What is
+// asserted is the DISPATCH: printVersion's output has its own test above, and the bug
+// both times was that this branch was never reached.
+func TestEveryVersionSpellingWorks(t *testing.T) {
+	for _, spelling := range []string{"version", "--version", "-V", "-v"} {
+		if code := run([]string{spelling}); code != 0 {
+			t.Errorf("run(%q) = %d, want 0. That spelling does not reach printVersion", spelling, code)
+		}
+	}
+}

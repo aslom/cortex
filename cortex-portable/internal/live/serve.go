@@ -341,6 +341,11 @@ func Serve(dir string, opt Options, out io.Writer) error {
 			slog.Warn("cost ledger: final flush failed", "error", err)
 		}
 	}
+	// The pid file goes last, and only on a clean stop. A stale one naming a dead
+	// process -- or a pid the OS has since reused -- misleads worse than no file does.
+	if err := livenames.RemovePID(dir); err != nil {
+		slog.Warn("could not remove the pid file", "path", livenames.PIDPath(dir), "error", err)
+	}
 	printStopped(out, dir)
 	return nil
 }
@@ -366,21 +371,23 @@ cortex-portable is running. It writes only into %s
       curl -s %s/v1/usage           # tokens and cost
       docs: %s
 
-  3. Or read it with agentop, if you already have it. It is NOT in this binary:
+  3. Or watch it live in agentop's traffic viewer, which IS built into this
+     binary -- agentop does not need to be installed:
 
-      agentop observe --endpoint %s
+      %s observe
+      %s agentop observe --endpoint %s
       docs: %s
 
-     agentop keeps its own settings in ~/.cortex/agentop-config.yaml; pass
-     --prefs FILE to put them elsewhere. That is agentop writing, not this
-     binary, which still writes nothing but the directory above.
+     The viewer keeps its own settings in %s inside the
+     directory above, written only if you save them with the yank key. Nothing
+     goes to ~/.cortex.
 
   4. Export the records, to keep after this directory is gone. Content-free:
      timings, token counts, cost, models and hosts; never prompts or replies:
 
+      %s export > records.ndjson
+      %s export --since 1h > recent.ndjson
       curl -s %s/v1/export > records.ndjson
-      curl -s '%s/v1/export?since=1h'
-      agentop export --endpoint %s --out records.ndjson
       docs: %s
 
      Export serves the ARCHIVE, which lags live traffic by a few seconds, so a
@@ -390,12 +397,16 @@ cortex-portable is running. It writes only into %s
   The bridge CA is PUBLIC and built into this binary; its key is not on disk.
   Stop with Ctrl-C. Then: %s rm
 
+  From another shell, or a sandbox where ps cannot see this process:
+
+      kill -INT "$(cat %s)"
+
 `, dir,
 		self, self, self,
 		api, api, api, livenames.DocsSessionAPI,
-		api, livenames.DocsAgentop,
-		api, api, api, livenames.DocsSessionExport,
-		self)
+		self, self, api, livenames.DocsAgentop, livenames.PrefsName,
+		self, self, api, livenames.DocsSessionExport,
+		self, livenames.PIDPath(dir))
 }
 
 func printStopped(out io.Writer, dir string) {
@@ -408,9 +419,9 @@ func printStopped(out io.Writer, dir string) {
 		// be read any more. Exporting needs the server up, which is the one thing
 		// somebody about to run `rm` no longer has.
 		"  To keep the measurements, start it again and export BEFORE removing:\n"+
-		"      curl -s %s/v1/export > records.ndjson\n"+
+		"      %s export > records.ndjson\n"+
 		"      docs: %s\n",
-		dir, self, self, livenames.SessionAPIURL(), livenames.DocsSessionExport)
+		dir, self, self, self, livenames.DocsSessionExport)
 }
 
 // listeners holds the sockets the plan reserved, so every port is taken before

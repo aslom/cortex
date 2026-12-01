@@ -24,6 +24,9 @@ type Options struct {
 	// LaunchArgs are the flags this run was given, recorded so an updater can restart
 	// the instance as it is rather than as a default one. See Descriptor.LaunchArgs.
 	LaunchArgs []string
+	// NoUpdateCheck is --no-update-check: skip the daily look for a newer release,
+	// including the network request. See internal/live/selfupdate.go.
+	NoUpdateCheck bool
 }
 
 // Resolve turns Options into an absolute directory and checks it is safe to write and,

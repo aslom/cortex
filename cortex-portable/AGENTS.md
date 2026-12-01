@@ -19,11 +19,24 @@ Issue: [rossoctl/cortex#1645](https://github.com/rossoctl/cortex/issues/1645).
 
 Break any of these and the project loses the thing that makes it worth having.
 
-1. **No existing file of the cortex repository is modified.** Check it in one command,
-   and it must return nothing:
+1. **No existing file of the cortex repository is modified.** Check it against the
+   **recorded base commit**, from the repository root, and it must return nothing:
 
    ```sh
-   git diff --diff-filter=M upstream/main
+   git diff --diff-filter=MD --name-only "$(cat cortex-portable/.upstream-base)"
+   ```
+
+   **Do not check against `upstream/main`.** It has already caused a false alarm: upstream
+   keeps committing, so *its* later changes to files nobody here has touched — three
+   workflow files, last time — come back as differences. The commit this branch forked
+   from is recorded in `.upstream-base` so that the question "did we change anything" has
+   an answer that does not drift. The only thing added outside `cortex-portable/` is the
+   release workflow, and that is checkable too:
+
+   ```sh
+   git diff --diff-filter=A --name-only "$(cat cortex-portable/.upstream-base)" \
+     -- . ':(exclude)cortex-portable'
+   # must print exactly: .github/workflows/cortex-portable-release.yml
    ```
 
    This is why the module sets `GOWORK=off` instead of adding itself to the repo's
@@ -37,9 +50,18 @@ Break any of these and the project loses the thing that makes it worth having.
    generated config and asserts every derived path is inside.
 
 3. **`env`, `exec` and `export` write nothing, anywhere.** Held by three checks, not by
-   intent: `internal/clientenv` does not import `internal/live` or `internal/view`
-   (`go list -deps`), its source is scanned for 18 write calls with an **empty**
-   allowlist, and a test fingerprints a decoy `$HOME` across a real `exec`.
+   intent: `internal/clientenv` does not import `internal/live`, `internal/view` or
+   `internal/childca` (`go list -deps`), its source is scanned for 18 write calls with an
+   **empty** allowlist, and a test fingerprints a decoy `$HOME` across a real `exec`.
+
+   `internal/childca` is the subtle one. `exec` needs the CA as a *file*, because every
+   trust mechanism takes a path and none takes bytes, and in a sandbox that cannot read
+   the server's trust directory the only source is the embedded copy — so something must
+   write a temporary file. That write is deliberate and it lives in `cmd`, which passes
+   the paths down as a `clientenv.Override`. The source scan would **not** have caught a
+   migration into `clientenv`: a call to `childca.Materialise` contains no `os.Create` of
+   its own, so the audit would pass while the guarantee quietly died. Hence the third
+   import-graph rule.
 
 4. **Everything listed in the approval prompt is everything that exists in the
    directory.** Add a file, add a line.
@@ -62,6 +84,9 @@ make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
   A skipped suite looks like a passing one in the summary line: check for `SKIP`.
 - `make` on macOS may be an Xcode shim; if `make --version` fails, run the `go` commands
   from the Makefile directly.
+- `make ca` regenerates the embedded CA. Read `scripts/gen-ca.sh` before you do:
+  rotating it re-points every client configured against the old one, and every
+  already-downloaded binary keeps the old one anyway.
 
 ## The things that have already gone wrong
 
@@ -78,26 +103,66 @@ list to read before changing anything nearby.
 | **`/v1/export` lags live traffic** | It serves the archive. Measured: three events in `/v1/sessions` immediately, in `/v1/export` ~20s later. A run that exports at once can legitimately get nothing |
 | **`SSL_CERT_FILE` is inert on macOS for Go** | `crypto/x509`'s `root_unix.go` excludes darwin. A Go program wanting the bridge CA must load it in process, which `test/agentsim` does and documents |
 | **The bridge tunnels Go clients on macOS** | By design upstream (`ClientTrust`), because a Go binary cannot be pointed at a CA file by environment there. Their requests are recorded as tunnels; bodies are not read |
+| **`ps` sees nothing inside a macOS seatbelt sandbox** | Measured: `ps -A` prints no rows and `ps -p <pid>` answers `operation not permitted`, while the ports are plainly bound. An orphaned server held 47800–47804 invisibly and failed a neighbouring test. This is why `run` records `<dir>/cortex-portable.pid` — in a sandbox it is the only way to reach the process |
+| **`/dev/fd/N` is not a private copy of the file on macOS** | It shares the parent's file description, offset included, so a child's **second** read returns 0 bytes. An unlinked temp file passed as `/dev/fd/N` looked like the perfect no-trace CA and is unusable; `childca` writes a real file and removes it. The regression test is named after the failure |
+| **`os.Stdin.Stat()` cannot tell a terminal from `/dev/null`** | Both are character devices, so `ModeCharDevice` answers yes to `cmd < /dev/null` and the prompt is printed to nobody. Only an `ioctl` distinguishes them, and that means `x/term`, which `go mod tidy -diff` gates against. So do not *detect* an answerer — **observe whether an answer arrived**, which is what `ask()` returns |
 
 ## Layout, and why the boundaries exist
 
 ```
-cmd/cortex-portable/     the six subcommands, flag parsing, exit codes
-internal/livenames/      names, five pinned ports, the descriptor. Stdlib only
+cmd/cortex-portable/     the seven subcommands, flag parsing, exit codes, and help.go
+cmd/cortex-portable-updater/  replacing a RUNNING instance, which `run` cannot
+internal/livenames/      names, five pinned ports, the descriptor, the pid file.
+                         Stdlib only
 internal/embedca/        the embedded CA + an in-memory tlsbridge.CASource
 internal/live/           THE WRITER: dir checks, approval, config, trust files,
-                         descriptor, relocation, rm, and the live subset of main()
+                         descriptor, pid file, relocation, rm, the daily update
+                         check, and the live subset of main()
 internal/clientenv/      WRITES NOTHING: discovery, identity checks, env, exec, export
+internal/childca/        a temp CA file for a child's lifetime. WRITES, from cmd only
 internal/view/           THE VIEWER: agentop's TUI. Writes, and says so
+internal/release/        resolving, downloading and verifying a published release
+internal/updater/        identifying a running instance and swapping a binary
+internal/version/        the version scheme and its ordering
+internal/cliflags/       an unknown flag turned into a useful message
+internal/stats/          opt-in anonymous counters. Nothing imports it yet
 internal/guard/          tests only: the structural guarantees
 test/agentsim/           a simulated agent — reads only its environment
+test/fakebin/            a stand-in binary, so a handoff can be proven
 test/e2e/                a simulated LLM with its own CA, and the suite
 ```
 
 The package split **is** the guarantee. `internal/clientenv` may import
-`internal/livenames` (names and reads) and must never import `internal/live` or
-`internal/view`. If the client half needs something from a writer, let the **command**
-call both rather than letting one import the other.
+`internal/livenames` (names and reads) and must never import `internal/live`,
+`internal/view` or `internal/childca`. If the client half needs something from a writer,
+let the **command** call both rather than letting one import the other.
+
+## `run` can replace its own binary, which changes what you are testing
+
+`run` checks for a newer official release at most once a day, stamped in
+`<dir>/last-time-update-check`, and if it finds one it offers to install it, keeps the
+old executable as `<self>-old`, and **`syscall.Exec`s the new one with the same
+arguments**. One PID throughout, so the terminal and the signals carry over and the
+shell keeps waiting on the same job. Two orderings in there are load-bearing:
+
+- **The stamp is written BEFORE the network request**, not after a successful one.
+  Otherwise a *declined* update loops — offer, decline, re-exec, offer — because the new
+  process reaches the same check with the same answer. A test reads the stamp from inside
+  the release resolver to hold this.
+- **It never installs unattended.** `--yes` approves the *directory listing*; a CI job
+  that agreed to a directory did not agree to have its executable replaced. `run --yes`
+  prints a note and installs nothing, and `--no-update-check` skips even the request.
+
+The check sits between setup and serve, which is why it can `exec` at all: nothing is
+bound yet, so there is nothing to unwind. Replacing a **serving** instance is a different
+problem — it holds five pinned ports — and that is still the separate updater binary's
+job, with `--restart` and the pid file.
+
+Known wart, named rather than fixed: **`--yes` answers two different questions** (approve
+this directory / approve replacing the binary). Splitting them is the obvious fix. It
+also means an e2e test cannot reach an interactive update in a *fresh* directory, because
+`live.Setup` wants a real terminal for the directory question and a pipe is not one; the
+tests create the directory in a first run and reuse it.
 
 ## Things that look like they need upstream changes and do not
 
@@ -127,6 +192,19 @@ call both rather than letting one import the other.
   one thing so any *other* difference still fails.
 - **Refusals name what was probed, where it looked, and the command that fixes it** —
   including why an installed Cortex is deliberately not used.
+- **One table, read by both the help and the error.** `rm --help` once answered
+  `unknown flag --help -- did you mean --help?`, because the flag was in the command's
+  known list and its parser had no case for it: two literals, one of them a lie. Flags
+  now live in `cmd/cortex-portable/help.go`'s `cmdFlags`, which both sides read, and a
+  test walks every command's own `--help`. The path a developer uses is not the path a
+  user takes, so the obvious spellings are the untested ones — `--version`, `-V`, `-v`
+  and `version` all answer, in both binaries.
+- **A diagnostic that guesses is worse than one that quotes.** An empty `export` printed
+  nothing at all while `clientenv.ExportLag`, written to explain exactly that, was
+  referenced by nothing. If a refusal or an empty result has a known cause, print it.
+- **Backticks cannot appear inside a backtick raw string.** This broke the build twice in
+  one session, both times while quoting a command name in help text. Use the usage text's
+  own quoting, or concatenate.
 - `livenames.Self()` for commands meant for another shell (absolute);
   `livenames.SelfShort()` for the shell you are in (as typed). The binary is usually not
   on `PATH`, so printing a bare name produces `command not found` from our own advice.
@@ -157,10 +235,27 @@ conclusion at least once:
 
 - `/dev/tty` — the viewer cannot render here. It reaches bubbletea's terminal setup and
   fails; that verifies wiring, not rendering.
-- `lsof`, `pgrep` — "nothing listens off loopback" is held by the listener-plan test, not
-  by observation.
+- `lsof`, `pgrep`, `ps` — "nothing listens off loopback" is held by the listener-plan
+  test, not by observation, and a process you started is **not** visible to `ps` here
+  (traps table). Read `<dir>/cortex-portable.pid` instead, and stop with
+  `kill -INT "$(cat <dir>/cortex-portable.pid)"`.
+- `/tmp` — denied. `os.TempDir()` answers `$TMPDIR` first, which is why `childca` falls
+  back to the live directory when the temp directory cannot be written.
 - `~/.ssh` — commits cannot be SSH-signed here.
 - A running instance elsewhere holds 47800–47804, which **skips** the port-bound tests.
 
 Say which of these applied. A summary line of `ok` next to a skipped suite is the easiest
 way to mislead everybody, including yourself.
+
+And two ways the shell itself has produced a wrong answer here:
+
+- **`$?` after a pipe is the pipe's status**, not the command's. This has cost time three
+  times in this project. Measure without pipes, or use `${pipestatus[1]}`.
+- **zsh does not word-split an unquoted parameter expansion**, unlike bash. `$cmd $args`
+  passes `"--latest --check"` as **one** argument, which produced a convincing but
+  entirely fake exit 2. Use an array, or write the flags out.
+
+Finally: **two observations taken at different times are not a comparison.** `export` was
+nearly reported as broken because the `curl` that "disproved" it ran after the archive had
+flushed. If timing could explain a difference, remove the timing before drawing the
+conclusion.

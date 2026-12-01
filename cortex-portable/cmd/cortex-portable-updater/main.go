@@ -63,6 +63,9 @@ Flags:
   --target PATH     the binary to replace. Default ./cortex-portable, then PATH
   --check           resolve and compare only; change nothing.
                     Exit 0 = current, 10 = an update is available
+  --latest          install the newest release whatever is installed now. For a dev or
+                    main build, which has no position in the version sequence: use this
+                    rather than looking up a version to pass to --ref
   --ref TAG         install this release, including an older one. Skips the age wait
   --restart         after replacing, stop the running instance and start the new binary
                     in the same directory, with the flags it was started with
@@ -75,7 +78,7 @@ Flags:
                     previous binary is kept as cortex-portable-updater-old-<version>
   --prune-old       delete those kept copies
   --yes             do not ask. The plan still prints
-  --version         print this updater's version
+  --version         print this updater's version. Also -V, -v, or the bare word version
 
 --check reports on both binaries: the cortex-portable it would update, and this
 updater itself. A release tarball holds both, so updating either is one download.
@@ -92,13 +95,26 @@ the same property.
 // knownFlags is what Suggest matches a typo against, and what the short error lists.
 // Kept beside the parser so a new flag added below without a line here shows up as a
 // flag the error message does not know about.
-var knownFlags = []string{"--target", "--check", "--ref", "--restart", "--force",
-	"--min-age", "--keep-backup", "--yes", "--version", "--help",
+var knownFlags = []string{"--target", "--check", "--ref", "--latest", "--restart", "--force",
+	"--min-age", "--keep-backup", "--yes", "--version", "-V", "--help",
 	"--self-update", "--prune-old"}
 
 type opts struct {
-	target     string
-	ref        string
+	target string
+	ref    string
+	// latest means "the newest release, whatever is installed now".
+	//
+	// It exists because the unorderable case had no answer that did not send the reader
+	// looking something up. A dev or main build cannot be compared against a release, so
+	// the updater refuses and names --ref <version> -- and the version it names is one it
+	// has just printed, so the user is copying a string back to a program that already
+	// knows it. "Give me the newest" needs no value at all.
+	//
+	// It is NOT a synonym for --ref with the newest version filled in. --ref is a
+	// deliberate choice of a SPECIFIC release and skips the age wait with it; --latest
+	// chooses no particular release, so the wait still applies and still protects against
+	// taking something nobody has had time to withdraw.
+	latest     bool
 	check      bool
 	restart    bool
 	force      bool
@@ -116,7 +132,12 @@ func run(args []string) int {
 	// the same spelling: release.Executable verifies a download by running
 	// `<binary> version`, and an updater that only knew --version failed that check and
 	// reported itself unrunnable -- which blocked --self-update entirely.
-	if len(args) == 1 && args[0] == "version" {
+	// Both binaries in a release answer every spelling of this question, and they must
+	// agree: release.Executable verifies a download by running `<binary> version`, and an
+	// updater that knew only --version failed that check, reported itself unrunnable, and
+	// blocked --self-update entirely. See the note in cmd/cortex-portable for why -V is
+	// the conventional short form and why -v is accepted alongside it.
+	if len(args) == 1 && (args[0] == "version" || args[0] == "-V" || args[0] == "-v") {
 		fmt.Printf("cortex-portable-updater %s\n", selfVersion)
 		return 0
 	}
@@ -162,6 +183,8 @@ func run(args []string) int {
 			o.check = true
 		case a == "--restart":
 			o.restart = true
+		case a == "--latest":
+			o.latest = true
 		case a == "--force":
 			o.force = true
 		case a == "--yes" || a == "-y":
@@ -188,6 +211,16 @@ func run(args []string) int {
 			return 2
 		}
 	}
+	// --latest and --ref state two different intentions -- "whatever is newest" and
+	// "this exact release" -- so a command carrying both has not said which. Refusing is
+	// better than picking one, since silently preferring --ref would make --latest look
+	// like it had been honoured.
+	if o.latest && o.ref != "" {
+		fmt.Fprintf(os.Stderr, "cortex-portable-updater: --latest and --ref %s contradict each other. "+
+			"--latest takes\n  the newest release; --ref takes the one you name. Pass one.\n", o.ref)
+		return 2
+	}
+
 	switch {
 	case o.pruneOld:
 		removed, err := updater.PruneOld()
@@ -244,10 +277,15 @@ func selfUpdate(o opts) int {
 	cmp, ok := version.Compare(selfVersion, rel.Version)
 	switch {
 	case o.ref != "":
+	case !ok && o.latest:
+		// Unorderable, and the user said "newest" rather than naming one. That is the
+		// whole point of --latest, and it is the case a dev build is always in.
+		fmt.Printf("\n%s has no position in the version sequence, and --latest says to take the "+
+			"newest anyway.\n", orDash(selfVersion))
 	case !ok:
-		fmt.Printf("\n%s cannot be ordered against %s, so this will not decide for you:\n\n"+
-			"    %s --self-update --ref %s --yes\n", orDash(selfVersion), rel.Version,
-			selfPath(), rel.Version)
+		fmt.Printf("\n%s cannot be ordered against %s: a dev or main build has no position in the\n"+
+			"version sequence, so this will not decide for you. To take the newest release:\n\n"+
+			"    %s --self-update --latest --yes\n", orDash(selfVersion), rel.Version, selfPath())
 		return 1
 	case cmp >= 0:
 		fmt.Println("\nthis updater is already current.")
@@ -257,9 +295,17 @@ func selfUpdate(o opts) int {
 	fmt.Printf("\nThis will:\n  download   %s\n  verify     against %s\n"+
 		"  replace    %s\n  keep       %s-old-%s\n\nNothing else is written.\n",
 		rel.AssetURL, rel.ChecksumsURL, self, self, orDash(selfVersion))
-	if !o.yes && !ask() {
-		fmt.Println("not approved; nothing was changed")
-		return 0
+	if !o.yes {
+		approved, answered := ask()
+		if !answered {
+			fmt.Printf("nobody answered, so nothing was changed.\n\n      %s --self-update --latest --yes\n",
+				selfPath())
+			return 1
+		}
+		if !approved {
+			fmt.Println("not approved; nothing was changed")
+			return 0
+		}
 	}
 
 	stage, beside, err := release.StageDir(self)
@@ -287,16 +333,35 @@ func selfUpdate(o opts) int {
 	return 0
 }
 
-// ask puts the one question these commands ask.
-func ask() bool {
+// ask puts the one question these commands ask, and reports whether an answer ARRIVED
+// as well as what it was.
+//
+// The two are different, and conflating them produced a real bug. A run with no human
+// on the other end -- CI, a cron job, `< /dev/null` -- reads EOF, which the old
+// single-bool version returned as "no". That is safe but it is not true, and it printed
+// "not approved; nothing was changed" with exit 0, as though somebody had considered the
+// plan and declined it.
+//
+// Reporting "nobody answered" lets the caller say so and name the unattended command,
+// which is the one thing that case actually needs.
+//
+// This replaced an os.Stdin.Stat()/ModeCharDevice check, which cannot work: /dev/null is
+// a character device too, so Stat cannot tell a terminal from it. Only an ioctl can, and
+// that is a dependency this module does not have (`go mod tidy -diff` is a CI gate).
+// Observing whether an answer arrives needs no detection at all, and is right for pipes,
+// closed stdin and /dev/null alike.
+func ask() (approved, answered bool) {
 	fmt.Print("\nProceed? [y/N] ")
 	var answer string
-	_, _ = fmt.Scanln(&answer)
+	if _, err := fmt.Scanln(&answer); err != nil && strings.TrimSpace(answer) == "" {
+		fmt.Println()
+		return false, false
+	}
 	switch strings.ToLower(strings.TrimSpace(answer)) {
 	case "y", "yes":
-		return true
+		return true, true
 	}
-	return false
+	return false, true
 }
 
 func update(o opts) int {
@@ -338,25 +403,35 @@ func update(o opts) int {
 
 	// Ordering is the version package's, not a semver library's: a -portable.N suffix
 	// sorts ABOVE the plain version here, and a stock semver compare gets that backwards.
+	// unorderable: the installed version has no position in the version sequence, so the
+	// comparison cannot decide and the human is asked instead. See the case below.
+	unorderable := false
 	cmp, ok := version.Compare(installed, rel.Version)
 	switch {
 	case o.ref != "":
 		// An explicit --ref is the one way to move backwards, so no comparison gates it.
+	case !ok && o.latest:
+		// Unorderable, and --latest is the user saying "newest, whatever I have now".
+		fmt.Printf("\n%s has no position in the version sequence, and --latest says to take the "+
+			"newest anyway.\n", orDash(installed))
 	case !ok:
-		// Name the release. The first version of this message said only "pass --ref to
-		// install a specific release" -- and it already KNEW which one, so the reader had
-		// to go and look up something this program had just printed two lines above. A
-		// refusal that withholds the answer it is holding is a worse refusal.
-		fmt.Printf("\n%s cannot be ordered against %s: a dev or main build has no position in the\n"+
-			"version sequence, and guessing one is how an updater downgrades somebody's working\n"+
-			"tree. So this will not decide for you -- name the release and it will:\n\n"+
-			"    %s --ref %s --yes\n\n"+
-			"(--ref is the deliberate choice, so it skips both this check and the age wait.)\n",
-			orDash(installed), rel.Version, selfPath(), rel.Version)
-		if o.check {
-			return 0
-		}
-		return 1
+		// A dev or main build. Three versions of this were worse, each in the same way.
+		//
+		// The first said only "pass --ref to install a specific release" -- while already
+		// KNOWING which one, printed two lines above. The second named the version, which
+		// fixed the lookup but left the reader copying a string back to the program that
+		// had just printed it. The third offered --latest, which is the right flag and
+		// still the wrong default: the bare command, which is what people run, refused.
+		//
+		// What all three got wrong is that a dev build is the case where somebody MOST
+		// wants to land on a release, and refusing is the least useful response to it.
+		// So: an update is available, the one thing this cannot prove is that it is
+		// newer, and that is a question for the human rather than grounds to stop.
+		//
+		// Not silently, though. The original caution was sound -- a build from main can
+		// be newer than the newest release, and installing would be a downgrade -- so it
+		// becomes a disclosure in the plan and a question, not a refusal.
+		unorderable = true
 	case cmp >= 0:
 		fmt.Println("\nalready up to date.")
 		reportSelf(rel)
@@ -364,30 +439,53 @@ func update(o opts) int {
 	}
 	if o.check {
 		fmt.Printf("\nan update is available: %s -> %s\n", orDash(installed), rel.Version)
+		if unorderable {
+			// Exit 10, not 0. A script asking "is there an update?" is better served by
+			// yes-with-a-caveat than by the 0 this used to return, which means "current"
+			// and was simply wrong for a dev build.
+			fmt.Printf("  %s has no position in the version sequence, so this cannot prove the\n"+
+				"  release is newer. Running without --check will ask before it installs.\n",
+				orDash(installed))
+		}
 		reportSelf(rel)
 		return exitUpdateAvailable
 	}
 
-	// The age rule, and only for an unattended resolution: --ref is a deliberate choice
-	// and skips it.
-	if o.ref == "" && o.minAge > 0 {
+	// The age rule, and only for an UNATTENDED resolution: --ref is a deliberate choice
+	// and skips it, and so does a run that is about to ask a human.
+	//
+	// The wait exists so that no unattended machine takes a release nobody has had time
+	// to withdraw. A person reading the plan, which now prints the release's age, is not
+	// an unattended machine -- and refusing them with "pass --min-age 0" would be one
+	// more flag to look up in the case that is already the most awkward one.
+	if o.ref == "" && o.minAge > 0 && !(unorderable && !o.yes) {
 		switch {
 		case rel.PublishedAt.IsZero():
 			// Unknown is not "old enough": that reading would turn a missing header into
 			// an instant install of a release minutes old.
-			fmt.Printf("\nrefusing: %s does not say when it was published, so the %s wait cannot be "+
-				"applied. Pass --min-age 0 to install anyway, or --ref %s\n",
-				rel.Tag, o.minAge, rel.Version)
+			fmt.Printf("\nrefusing: %s does not say when it was published, so the %s wait cannot be\n"+
+				"applied. To install it anyway:\n\n    %s%s --min-age 0 --yes\n",
+				rel.Tag, o.minAge, selfPath(), latestArg(o))
 			return 1
 		case time.Since(rel.PublishedAt) < o.minAge:
-			fmt.Printf("\n%s was published %s ago, and this waits %s before installing a release "+
-				"nobody has had time to withdraw.\n\n  Pass --min-age 0 to install it now, or "+
-				"--ref %s.\n", rel.Version, time.Since(rel.PublishedAt).Round(time.Minute), o.minAge, rel.Version)
+			fmt.Printf("\n%s was published %s ago, and this waits %s before installing a release\n"+
+				"nobody has had time to withdraw. To install it now:\n\n    %s%s --min-age 0 --yes\n",
+				rel.Version, time.Since(rel.PublishedAt).Round(time.Minute), o.minAge,
+				selfPath(), latestArg(o))
 			return 1
 		}
 	}
 
+	if unorderable {
+		fmt.Printf("\n%s has no position in the version sequence, so this cannot tell whether\n"+
+			"%s is newer or older than what you have. If yours is a build from main, this\n"+
+			"is a DOWNGRADE to the newest official release.\n", orDash(installed), rel.Version)
+	}
 	fmt.Printf("\nThis will:\n")
+	fmt.Printf("  release    %s   (the newest official release)\n", rel.Tag)
+	if !rel.PublishedAt.IsZero() {
+		fmt.Printf("  published  %s ago\n", time.Since(rel.PublishedAt).Round(time.Minute))
+	}
 	fmt.Printf("  download   %s\n", rel.AssetURL)
 	fmt.Printf("  verify     against %s\n", rel.ChecksumsURL)
 	fmt.Printf("  replace    %s   (the old one is kept as %s.old until the new one works)\n",
@@ -402,9 +500,20 @@ func update(o opts) int {
 		}
 	}
 	fmt.Println("\nNothing outside those two paths is written.")
-	if !o.yes && !ask() {
-		fmt.Println("not approved; nothing was changed")
-		return 0
+	if !o.yes {
+		approved, answered := ask()
+		switch {
+		case !answered:
+			// Exit 1, not 0: nothing happened and nobody chose that, so a script must be
+			// able to tell this from a successful no-op.
+			fmt.Printf("nobody answered, so nothing was changed -- stdin reached end of input.\n\n"+
+				"  To install the newest official release unattended:\n\n      %s --latest --yes\n",
+				selfPath())
+			return 1
+		case !approved:
+			fmt.Println("not approved; nothing was changed")
+			return 0
+		}
 	}
 
 	stage, beside, err := release.StageDir(t.Path)
@@ -477,8 +586,11 @@ func reportSelf(rel *release.Release) {
 	cmp, ok := version.Compare(selfVersion, rel.Version)
 	switch {
 	case !ok:
+		// --latest, not --ref: this is the dev-build case, which is exactly the one
+		// --latest exists for, and a suggestion that makes the reader copy a version
+		// string back to the program that printed it is the thing being fixed.
 		fmt.Printf("\nthis updater is %s, which has no place in the version sequence. To put it on "+
-			"a release:\n    %s --self-update --ref %s --yes\n", orDash(selfVersion), selfPath(), rel.Version)
+			"the newest release:\n    %s --self-update --latest --yes\n", orDash(selfVersion), selfPath())
 	case cmp < 0:
 		fmt.Printf("\nthis updater is also out of date (%s -> %s):\n    %s --self-update\n",
 			selfVersion, rel.Version, selfPath())
@@ -506,4 +618,17 @@ func orDash(s string) string {
 func fail(err error) int {
 	fmt.Fprintf(os.Stderr, "cortex-portable-updater: %v\n", err)
 	return 1
+}
+
+// latestArg echoes --latest back into a suggested command when it was given.
+//
+// Without it, a message printed during a --latest run would suggest a command that omits
+// it -- and for the unorderable case that command would stop at the ordering gate, which
+// is the gate --latest was passed to get through. A suggested command that does not work
+// is worse than no suggestion.
+func latestArg(o opts) string {
+	if o.latest {
+		return " --latest"
+	}
+	return ""
 }

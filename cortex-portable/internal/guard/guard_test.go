@@ -244,6 +244,35 @@ func repoRoot(t *testing.T) string {
 	return strings.TrimSpace(string(out))
 }
 
+// TestTheWriterOfSampleProfilesIsUnreachableFromTheClientPath.
+//
+// internal/nonoconf writes files into the CURRENT directory -- the only place in this
+// program that writes outside the one directory `run` owns. That is deliberate (a nono
+// profile is useless inside a directory `rm` deletes) and it is exactly why it must stay
+// behind the same import boundary as every other writer: `env`, `exec` and `export`
+// promise they write nothing anywhere, and a path from clientenv to a package that calls
+// os.WriteFile would end that promise without failing the AST audit, which only reads
+// clientenv's own files.
+//
+// nonoconf importing clientenv is fine and happens in its tests: the direction that
+// matters is the one this forbids.
+func TestTheWriterOfSampleProfilesIsUnreachableFromTheClientPath(t *testing.T) {
+	const nonoconf = modulePath + "/internal/nonoconf"
+	out, err := exec.Command("go", "list", "-deps", clientPkg).Output()
+	if err != nil {
+		t.Fatalf("go list -deps %s: %v", clientPkg, err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == nonoconf {
+			t.Fatalf("%s imports %s (directly or through another package).\n\n"+
+				"nonoconf WRITES files, and into the current directory rather than the one "+
+				"approved directory. %s promises it writes nothing at all. Generating sample "+
+				"profiles belongs in cmd/cortex-portable, which is where writes are allowed and "+
+				"visible.", clientPkg, nonoconf, clientPkg)
+		}
+	}
+}
+
 // TestTheWriterOfTransientFilesIsUnreachableFromTheClientPath keeps the no-write
 // guarantee STRUCTURAL after internal/childca was added.
 //
