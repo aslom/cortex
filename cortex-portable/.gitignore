@@ -1,0 +1,29 @@
+# Build output.
+/bin/
+
+# Binaries that land beside the source when built from the repo root. A Go binary has
+# no extension, so no glob can tell a compiled output from a package directory; one
+# line per binary is the only safe pattern. Anchored with a leading slash, or a bare
+# name would also match the package DIRECTORY and silently ignore its source files.
+/cortex-portable
+/agentsim
+
+# Certificates and keys. There is deliberately NO exception, and there is one place
+# that could have needed one: the TLS-bridge CA this binary embeds is committed and
+# PUBLIC by design. It is not stored as PEM -- internal/embedca holds ca.crt.b64 and
+# ca.key.b64, base64 under a header that says in words that the material is public
+# test material and not a secret, which the loader requires. So these rules stay
+# absolute, and a reader or a scanner meeting that directory is not asked to judge a
+# bare private key.
+#
+# If you are about to add `!something.key` here, that is the pattern to follow
+# instead: see internal/embedca/embedca.go and scripts/gen-ca.sh.
+*.pem
+*.key
+*.crt
+*.p12
+
+# A portable directory created by running the tool inside this checkout.
+.cortex-portable/
+
+.DS_Store

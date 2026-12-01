@@ -1,0 +1,277 @@
+// Package release resolves and downloads cortex-portable releases.
+//
+// It is the half of the updater that talks to the network, kept separate from the half
+// that replaces files so each can be tested on its own.
+//
+// # Resolving "latest" uses two sources, and that is not redundancy
+//
+// Copied from cortex's own installer, including the reason, which was paid for:
+// api.github.com allows 60 unauthenticated requests per hour PER IP, shared by everyone
+// behind one NAT, and exhausting it broke the documented one-liner install and told
+// people to go find a version by hand. So the redirect goes first — GET
+// /releases/latest WITHOUT following it, because the redirect TARGET carries the tag and
+// the page behind it is never needed — and the API is the fallback.
+//
+// A shape check is the backstop: each source yields a tag or nothing, and reaching the
+// end empty means neither answered (an error page, a rate-limit body, a schema change),
+// so this fails with advice rather than building a download URL out of garbage.
+//
+// # What verification proves
+//
+// SHA-256 against the release's checksums.txt, which is served by the same host as the
+// artifact. That proves the download was not CORRUPTED; it does not prove PROVENANCE,
+// because anyone who can publish a release satisfies it. cortex's installer has the same
+// property. Closing it needs a signature over the checksums, which is a release-process
+// change rather than something this code can do alone.
+package release
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// Repo is where releases come from. Overridable for tests, which stand up a local
+// server rather than reaching GitHub.
+var (
+	Repo       = "aslom/cortex-portable"
+	GitHubBase = "https://github.com"
+	APIBase    = "https://api.github.com"
+)
+
+// init lets the end-to-end test point every URL at a local server. An environment
+// variable rather than a flag: a flag that redirects where a binary downloads itself
+// from is a footgun on a real machine, and this is only ever set by the test.
+func init() {
+	if v := os.Getenv("CORTEX_PORTABLE_RELEASE_BASE"); v != "" {
+		GitHubBase, APIBase = v, v
+	}
+	if v := os.Getenv("CORTEX_PORTABLE_RELEASE_REPO"); v != "" {
+		Repo = v
+	}
+}
+
+// tagRE is the shape check. Reaching the end of resolution without matching it means no
+// source answered usefully, which must fail rather than produce a URL.
+var tagRE = regexp.MustCompile(`^v[0-9][0-9A-Za-z.\-+]*$`)
+
+// Release is what was resolved.
+type Release struct {
+	Tag         string
+	PublishedAt time.Time
+	// AssetURL and ChecksumsURL are where this platform's tarball and the release's
+	// checksums.txt live.
+	AssetURL     string
+	ChecksumsURL string
+	AssetName    string
+}
+
+var client = &http.Client{
+	Timeout: 2 * time.Minute,
+	// The redirect is the answer, so it must not be followed: the tag is in the Location
+	// header of /releases/latest, and following it downloads an HTML page nobody needs.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// AssetName is the per-platform tarball name, in the same shape cortex's own releases
+// use: <name>_<version>_<os>_<arch>.tar.gz.
+func AssetName(tag string) string {
+	return fmt.Sprintf("cortex-portable_%s_%s_%s.tar.gz", tag, runtime.GOOS, runtime.GOARCH)
+}
+
+// Latest resolves the newest release.
+func Latest() (*Release, error) {
+	tag := tagFromRedirect()
+	if tag == "" {
+		tag = tagFromAPI()
+	}
+	if !tagRE.MatchString(tag) {
+		return nil, fmt.Errorf("could not work out the newest release of %s.\n\n"+
+			"  Neither %s/%s/releases/latest nor %s/repos/%s/releases/latest answered with a "+
+			"version tag. That is usually a rate limit (the API allows 60 requests an hour per "+
+			"IP, shared behind a NAT) or no releases yet.\n\n"+
+			"  Pass --ref vX.Y.Z to name a release, or try again later",
+			Repo, GitHubBase, Repo, APIBase, Repo)
+	}
+	return Pinned(tag)
+}
+
+// Pinned builds a Release for a named tag, without resolving anything.
+func Pinned(tag string) (*Release, error) {
+	if !tagRE.MatchString(tag) {
+		return nil, fmt.Errorf("%q does not look like a release tag (expected vX.Y.Z…)", tag)
+	}
+	base := fmt.Sprintf("%s/%s/releases/download/%s", GitHubBase, Repo, tag)
+	r := &Release{
+		Tag:          tag,
+		AssetName:    AssetName(tag),
+		AssetURL:     base + "/" + AssetName(tag),
+		ChecksumsURL: base + "/checksums.txt",
+	}
+	// The publication time comes from checksums.txt's own Last-Modified, which is what
+	// cortex's installer uses for the same purpose: it is the moment the release became
+	// complete, rather than when the tag was created.
+	r.PublishedAt = lastModified(r.ChecksumsURL)
+	return r, nil
+}
+
+// tagFromRedirect reads the tag off where /releases/latest redirects.
+func tagFromRedirect() string {
+	resp, err := client.Get(GitHubBase + "/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+	if err != nil {
+		return ""
+	}
+	defer drain(resp)
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return ""
+	}
+	// .../releases/tag/v0.10.4 — and only this repository's tag page counts.
+	i := strings.LastIndex(loc, "/releases/tag/")
+	if i < 0 {
+		return ""
+	}
+	return loc[i+len("/releases/tag/"):]
+}
+
+// tagFromAPI is the fallback, and the one with the rate limit.
+func tagFromAPI() string {
+	resp, err := client.Get(APIBase + "/repos/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+	if err != nil {
+		return ""
+	}
+	defer drain(resp)
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var body struct {
+		TagName string `json:"tag_name"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body) != nil {
+		return ""
+	}
+	return body.TagName
+}
+
+// lastModified returns the Last-Modified of url, or the zero time.
+//
+// Zero means "unknown", and callers must treat that as "cannot apply the age rule"
+// rather than as "published at the epoch, so old enough" — the second reading would
+// turn a missing header into an instant install of a release minutes old.
+func lastModified(url string) time.Time {
+	req, err := http.NewRequest(http.MethodHead, url, nil) //nolint:noctx // bounded by client.Timeout
+	if err != nil {
+		return time.Time{}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return time.Time{}
+	}
+	defer drain(resp)
+	t, err := http.ParseTime(resp.Header.Get("Last-Modified"))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// Download fetches the release's asset into dir, verifies it against the release's
+// checksums.txt, extracts the binary, and returns its path.
+//
+// Verify-then-use, in that order and in a staging directory: nothing the caller owns is
+// touched until the bytes are known to be the right ones, so a failed or tampered
+// download costs nothing.
+func (r *Release) Download(dir string) (string, error) {
+	sums, err := r.fetchChecksums()
+	if err != nil {
+		return "", err
+	}
+	want, ok := sums[r.AssetName]
+	if !ok {
+		return "", fmt.Errorf("%s does not list %s.\n\n"+
+			"  That release has no build for %s/%s", r.ChecksumsURL, r.AssetName,
+			runtime.GOOS, runtime.GOARCH)
+	}
+
+	tgz := filepath.Join(dir, r.AssetName)
+	got, err := downloadTo(r.AssetURL, tgz)
+	if err != nil {
+		return "", err
+	}
+	if got != want {
+		return "", fmt.Errorf("%s does not match its checksum.\n\n"+
+			"  expected %s\n  got      %s\n\n"+
+			"  Nothing was installed. A retry is worth one attempt (a truncated transfer looks "+
+			"exactly like this); a second failure means the release or the network is not to be "+
+			"trusted", r.AssetName, want, got)
+	}
+	return extractBinary(tgz, dir)
+}
+
+func (r *Release) fetchChecksums() (map[string]string, error) {
+	resp, err := client.Get(r.ChecksumsURL) //nolint:noctx // bounded by client.Timeout
+	if err != nil {
+		return nil, fmt.Errorf("fetching %s: %w", r.ChecksumsURL, err)
+	}
+	defer drain(resp)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s answered HTTP %d; release %s may not exist",
+			r.ChecksumsURL, resp.StatusCode, r.Tag)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	// GNU coreutils shape: "<hex>  <name>", two spaces, one per line.
+	out := map[string]string{}
+	for _, line := range strings.Split(string(body), "\n") {
+		f := strings.Fields(strings.TrimSpace(line))
+		if len(f) == 2 && len(f[0]) == 64 {
+			out[f[1]] = f[0]
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s holds no checksums", r.ChecksumsURL)
+	}
+	return out, nil
+}
+
+// downloadTo streams url to path and returns its SHA-256, hashing as it writes so the
+// file is never read twice.
+func downloadTo(url, path string) (string, error) {
+	resp, err := client.Get(url) //nolint:noctx // bounded by client.Timeout
+	if err != nil {
+		return "", fmt.Errorf("fetching %s: %w", url, err)
+	}
+	defer drain(resp)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%s answered HTTP %d", url, resp.StatusCode)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 1<<30)); err != nil {
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func drain(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+}

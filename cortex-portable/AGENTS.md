@@ -1,0 +1,166 @@
+# AGENTS.md — working on cortex-portable
+
+Notes for an agent or a person picking this up. The design is in
+[`docs/design.md`](docs/design.md) and what is actually built is in
+[`docs/implementation-report.md`](docs/implementation-report.md); this file is the
+working knowledge that is not obvious from either, and the rules that look like
+preferences but are load-bearing.
+
+## What this is, in one paragraph
+
+A single binary that runs Cortex against your own agent traffic, writes only inside one
+directory you approve, listens on loopback only, carries its own TLS-bridge CA, and
+removes every trace with one command. It is **not a fork of cortex**: it imports
+`github.com/rossoctl/cortex/core` as a dependency and re-implements the parts of
+`cmd/cortex` and `cmd/agentop` that Go cannot import, because those are `package main`.
+Issue: [rossoctl/cortex#1645](https://github.com/rossoctl/cortex/issues/1645).
+
+## The four rules that are not negotiable
+
+Break any of these and the project loses the thing that makes it worth having.
+
+1. **No existing file of the cortex repository is modified.** Check it in one command,
+   and it must return nothing:
+
+   ```sh
+   git diff --diff-filter=M upstream/main
+   ```
+
+   This is why the module sets `GOWORK=off` instead of adding itself to the repo's
+   `go.work`, and why there is **no `replace` directive** — a test fails the build if
+   `go.mod` gains one, because a replace would make the build depend on a local checkout
+   and hide whether `core`'s exported API is still sufficient.
+
+2. **`run` writes only inside the directory it printed and the user approved.** Three
+   config keys are mandatory because core's defaults are all outside it:
+   `cost_ledger.dir`, `session.archive.dir`, `memory.limit_mb`. A test loads the
+   generated config and asserts every derived path is inside.
+
+3. **`env`, `exec` and `export` write nothing, anywhere.** Held by three checks, not by
+   intent: `internal/clientenv` does not import `internal/live` or `internal/view`
+   (`go list -deps`), its source is scanned for 18 write calls with an **empty**
+   allowlist, and a test fingerprints a decoy `$HOME` across a real `exec`.
+
+4. **Everything listed in the approval prompt is everything that exists in the
+   directory.** Add a file, add a line.
+
+## Build and test
+
+```sh
+make build            # bin/cortex-portable
+make check            # gofmt, vet, tidy -diff, every test
+make test-e2e         # the port-bound tests (needs 47800-47804 free)
+make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
+./scripts/demo.sh     # a guided walkthrough with a stub model endpoint
+```
+
+- **`GOWORK=off` is required** for every `go` command here. The Makefile exports it.
+- **Build tags are required.** They live in `.build-tags`, read by the Makefile. A build
+  with no tags registers no plugins and **rejects every config it is handed** — `version`
+  says so rather than letting you find out at boot.
+- **The e2e tests bind fixed ports** and skip, with a message, when something holds them.
+  A skipped suite looks like a passing one in the summary line: check for `SKIP`.
+- `make` on macOS may be an Xcode shim; if `make --version` fails, run the `go` commands
+  from the Makefile directly.
+
+## The things that have already gone wrong
+
+Each of these cost real time. They are in the code as comments too, but they are the
+list to read before changing anything nearby.
+
+| Trap | What happens |
+|---|---|
+| **`context-guru` writes outside the directory** | Its SQLite state path is not configurable (`core/plugins/contextguru/statedb.go`): `~/.cortex`, or `os.UserCacheDir()` otherwise. It **fails open to memory**, so the write is silent either way. The config deliberately does not enable it, and a test asserts the plugin list |
+| **Go never proxies a loopback host** | `golang.org/x/net/http/httpproxy`'s `useProxy` refuses, with no override — not `NO_PROXY`, not an empty one. A Go client aimed at a stub LLM on `127.0.0.1` connects **direct**, and the failure reads as `x509: certificate signed by unknown authority`, i.e. exactly like a broken bridge. `test/agentsim` honours `HTTPS_PROXY` itself for this reason |
+| **Omitting `transparent_proxy_addr` does not remove that listener** | core's preset refills it with `:8082`, on every interface. The address is pinned and the `noRedirectInFront=true` argument to `ListenerPlan` is what stops the bind. A companion assertion checks the `false` case would plan a fifth listener, so the test cannot rot |
+| **`cost_ledger.enabled: true` with no `dir:`** | Writes `~/.cortex/cost` on a machine that never installed Cortex. `LedgerEnabled` honours a key that is merely *present* and ignores the caller's default |
+| **The forward proxy is configured by struct fields, not constructor args** | Nine `fpSrv.X = …` assignments with usable zero values. A tenth added upstream compiles here and silently loses a behaviour. The conformance test that would catch it is **not built** — this is the largest known gap |
+| **`/v1/export` lags live traffic** | It serves the archive. Measured: three events in `/v1/sessions` immediately, in `/v1/export` ~20s later. A run that exports at once can legitimately get nothing |
+| **`SSL_CERT_FILE` is inert on macOS for Go** | `crypto/x509`'s `root_unix.go` excludes darwin. A Go program wanting the bridge CA must load it in process, which `test/agentsim` does and documents |
+| **The bridge tunnels Go clients on macOS** | By design upstream (`ClientTrust`), because a Go binary cannot be pointed at a CA file by environment there. Their requests are recorded as tunnels; bodies are not read |
+
+## Layout, and why the boundaries exist
+
+```
+cmd/cortex-portable/     the six subcommands, flag parsing, exit codes
+internal/livenames/      names, five pinned ports, the descriptor. Stdlib only
+internal/embedca/        the embedded CA + an in-memory tlsbridge.CASource
+internal/live/           THE WRITER: dir checks, approval, config, trust files,
+                         descriptor, relocation, rm, and the live subset of main()
+internal/clientenv/      WRITES NOTHING: discovery, identity checks, env, exec, export
+internal/view/           THE VIEWER: agentop's TUI. Writes, and says so
+internal/guard/          tests only: the structural guarantees
+test/agentsim/           a simulated agent — reads only its environment
+test/e2e/                a simulated LLM with its own CA, and the suite
+```
+
+The package split **is** the guarantee. `internal/clientenv` may import
+`internal/livenames` (names and reads) and must never import `internal/live` or
+`internal/view`. If the client half needs something from a writer, let the **command**
+call both rather than letting one import the other.
+
+## Things that look like they need upstream changes and do not
+
+- **An in-memory CA.** `tlsbridge.CASource` is an exported *interface*, so twelve lines
+  give a CA that never touches disk. `cmd/cortex` cannot do this, because its `main.go`
+  loads the pair with `EnsureFileSource`.
+- **The viewer.** `cmd/agentop` is `package main`, but `cmd/agentop/tui` is not, and the
+  whole TUI is behind `tui.Run`. `RunOptions.Save` is a callback, and nil disables
+  persistence, so the caller decides whether and where it writes.
+- **Reading `core` at all.** It has no release tags; a pseudo-version from a commit
+  resolves fine, and `core/go.mod` has no replace directives of its own.
+
+## Things that genuinely do need upstream changes
+
+1. `context-guru`: a path setting for its state DB. Blocks the token-savings story.
+2. `script`: `SlotDir` hard-codes `~/.cortex/plugins` and rejects absolute paths.
+3. `cpex`: needs cgo, which would end the single static cross-built binary.
+4. The nine environment-variable names live in `cmd/agentop` (`package main`), so every
+   consumer copies them. A `core/agentenv` would make it one derivation.
+
+## Conventions
+
+- **Comments explain *why*, including what was tried and rejected.** Several comments
+  here are the only record of a trap above; do not trim them to make a diff smaller.
+- **A test states an invariant, and its failure message says what to do.** Where a test
+  encodes a deliberate difference from upstream (the omitted plugin), it subtracts that
+  one thing so any *other* difference still fails.
+- **Refusals name what was probed, where it looked, and the command that fixes it** —
+  including why an installed Cortex is deliberately not used.
+- `livenames.Self()` for commands meant for another shell (absolute);
+  `livenames.SelfShort()` for the shell you are in (as typed). The binary is usually not
+  on `PATH`, so printing a bare name produces `command not found` from our own advice.
+- Commits: `git commit -s` (DCO), and `Assisted-By: Claude (Anthropic AI)
+  <noreply@anthropic.com>` — never `Co-Authored-By`, per the cortex repo's own rule.
+
+## Editing the documents
+
+They have no compiler, which is the whole hazard: every code mistake here was caught by
+`go build` or a test within seconds, and a documentation mistake is caught by somebody
+reading it later. One has already happened — a slice between two anchors that were not in
+document order deleted four sections of `docs/design.md`, and the line count went *up*,
+so nothing looked wrong (report, finding i).
+
+So: after any structural edit to a doc, compare the heading list before and after.
+
+```sh
+grep -n '^## ' docs/design.md        # before and after; diff them
+```
+
+Delete by matching the block you mean, never by slicing between two found positions
+unless you have checked their order.
+
+## Before claiming something works
+
+The sandbox this was built in blocks several things, and each one has produced a false
+conclusion at least once:
+
+- `/dev/tty` — the viewer cannot render here. It reaches bubbletea's terminal setup and
+  fails; that verifies wiring, not rendering.
+- `lsof`, `pgrep` — "nothing listens off loopback" is held by the listener-plan test, not
+  by observation.
+- `~/.ssh` — commits cannot be SSH-signed here.
+- A running instance elsewhere holds 47800–47804, which **skips** the port-bound tests.
+
+Say which of these applied. A summary line of `ok` next to a skipped suite is the easiest
+way to mislead everybody, including yourself.
