@@ -224,8 +224,16 @@ func update(o opts) int {
 	case o.ref != "":
 		// An explicit --ref is the one way to move backwards, so no comparison gates it.
 	case !ok:
-		fmt.Println("\nthe installed version cannot be ordered against the release (a dev or main " +
-			"build), so this will not decide for you. Pass --ref to install a specific release.")
+		// Name the release. The first version of this message said only "pass --ref to
+		// install a specific release" -- and it already KNEW which one, so the reader had
+		// to go and look up something this program had just printed two lines above. A
+		// refusal that withholds the answer it is holding is a worse refusal.
+		fmt.Printf("\n%s cannot be ordered against %s: a dev or main build has no position in the\n"+
+			"version sequence, and guessing one is how an updater downgrades somebody's working\n"+
+			"tree. So this will not decide for you -- name the release and it will:\n\n"+
+			"    %s --ref %s --yes\n\n"+
+			"(--ref is the deliberate choice, so it skips both this check and the age wait.)\n",
+			orDash(installed), rel.Version, selfPath(), rel.Version)
 		if o.check {
 			return 0
 		}
@@ -343,6 +351,15 @@ func update(o opts) int {
 	}
 	fmt.Printf("\nnow at %s\n", rel.Version)
 	return 0
+}
+
+// selfPath is how to spell this binary in a command the reader can paste. argv[0] as
+// typed, because they are standing in the shell they typed it in.
+func selfPath() string {
+	if len(os.Args) > 0 && os.Args[0] != "" {
+		return os.Args[0]
+	}
+	return "cortex-portable-updater"
 }
 
 func orDash(s string) string {
