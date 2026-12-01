@@ -118,12 +118,25 @@ type Release struct {
 	AssetName    string
 }
 
-var client = &http.Client{
-	Timeout: 2 * time.Minute,
-	// The redirect is the answer, so it must not be followed: the tag is in the Location
-	// header of /releases/latest, and following it downloads an HTML page nobody needs.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
+// TWO clients, because this package makes two kinds of request with opposite needs —
+// and using one for both was a bug that only a real GitHub could expose.
+//
+// resolveClient must NOT follow redirects: the tag is in the Location header of
+// /releases/latest, and following it fetches an HTML page nobody needs.
+//
+// fetchClient MUST follow them: GitHub serves release assets by redirecting to
+// objects.githubusercontent.com, so a non-following client sees 302 and nothing else.
+// With one shared non-following client, `--check` worked (it only reads the redirect)
+// while every actual download failed with "answered HTTP 302". The end-to-end test did
+// not catch it either, because its local server hands assets back directly — a fake that
+// is simpler than the real thing in exactly the dimension that mattered.
+var (
+	resolveClient = &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	fetchClient = &http.Client{Timeout: 2 * time.Minute}
+)
 
 // AssetName is the per-platform tarball name, in the same shape cortex's own releases
 // use: <name>_<version>_<os>_<arch>.tar.gz.
@@ -174,7 +187,7 @@ func Pinned(ref string) (*Release, error) {
 
 // tagFromRedirect reads the tag off where /releases/latest redirects.
 func tagFromRedirect() string {
-	resp, err := client.Get(GitHubBase + "/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+	resp, err := resolveClient.Get(GitHubBase + "/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
 	if err != nil {
 		return ""
 	}
@@ -193,7 +206,7 @@ func tagFromRedirect() string {
 
 // tagFromAPI is the fallback, and the one with the rate limit.
 func tagFromAPI() string {
-	resp, err := client.Get(APIBase + "/repos/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
+	resp, err := resolveClient.Get(APIBase + "/repos/" + Repo + "/releases/latest") //nolint:noctx // bounded by client.Timeout
 	if err != nil {
 		return ""
 	}
@@ -220,7 +233,7 @@ func lastModified(url string) time.Time {
 	if err != nil {
 		return time.Time{}
 	}
-	resp, err := client.Do(req)
+	resp, err := fetchClient.Do(req)
 	if err != nil {
 		return time.Time{}
 	}
@@ -266,7 +279,7 @@ func (r *Release) Download(dir string) (string, error) {
 }
 
 func (r *Release) fetchChecksums() (map[string]string, error) {
-	resp, err := client.Get(r.ChecksumsURL) //nolint:noctx // bounded by client.Timeout
+	resp, err := fetchClient.Get(r.ChecksumsURL) //nolint:noctx // bounded by client.Timeout
 	if err != nil {
 		return nil, fmt.Errorf("fetching %s: %w", r.ChecksumsURL, err)
 	}
@@ -296,7 +309,7 @@ func (r *Release) fetchChecksums() (map[string]string, error) {
 // downloadTo streams url to path and returns its SHA-256, hashing as it writes so the
 // file is never read twice.
 func downloadTo(url, path string) (string, error) {
-	resp, err := client.Get(url) //nolint:noctx // bounded by client.Timeout
+	resp, err := fetchClient.Get(url) //nolint:noctx // bounded by client.Timeout
 	if err != nil {
 		return "", fmt.Errorf("fetching %s: %w", url, err)
 	}

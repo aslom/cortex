@@ -88,16 +88,33 @@ func newFakeReleases(t *testing.T) *fakeReleases {
 			}
 			_, _ = w.Write([]byte(body))
 		case strings.HasSuffix(name, ".tar.gz"):
-			body, ok := f.tarballs[tag]
-			if !ok {
+			if _, ok := f.tarballs[tag]; !ok {
 				http.NotFound(w, r)
 				return
 			}
-			f.hits["asset"]++
-			_, _ = w.Write(body)
+			// REDIRECT, as GitHub does: release assets are served from
+			// objects.githubusercontent.com. The first version of this fake handed the
+			// bytes back directly, which made it simpler than reality in the one
+			// dimension that mattered -- a single non-redirect-following HTTP client
+			// passed every test here and failed on the first real download.
+			f.hits["asset-redirect"]++
+			w.Header().Set("Location", f.srv.URL+"/objects/"+tag+"/"+name)
+			w.WriteHeader(http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
+	})
+	// Where the asset redirect lands, standing in for objects.githubusercontent.com.
+	mux.HandleFunc("/objects/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/objects/")
+		tag, _, _ := strings.Cut(rest, "/")
+		body, ok := f.tarballs[strings.TrimPrefix(tag, release.TagPrefix)]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		f.hits["asset"]++
+		_, _ = w.Write(body)
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -382,3 +399,36 @@ var (
 	fakeMu    sync.Mutex
 	fakeCache map[string][]byte
 )
+
+// TestFakeServerRedirectsAssets guards the fixture itself: if this fake ever stops
+// redirecting, it stops testing the thing that broke in production.
+func TestFakeServerRedirectsAssets(t *testing.T) {
+	f := newFakeReleases(t)
+	f.publish(t, "v0.10.7-portable.1", false)
+	if f.hits["asset-redirect"] != 0 {
+		t.Fatal("precondition")
+	}
+	rel, err := release.Pinned("v0.10.7-portable.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pinned uses the package-level bases, which the subprocess tests set by env var;
+	// in-process they are the defaults, so point them here.
+	oldG, oldA, oldR := release.GitHubBase, release.APIBase, release.Repo
+	release.GitHubBase, release.APIBase, release.Repo = f.srv.URL, f.srv.URL, "aslom/cortex-portable"
+	t.Cleanup(func() { release.GitHubBase, release.APIBase, release.Repo = oldG, oldA, oldR })
+	rel, err = release.Pinned("v0.10.7-portable.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rel.Download(t.TempDir()); err != nil {
+		t.Fatalf("downloading through a redirect failed: %v", err)
+	}
+	if f.hits["asset-redirect"] == 0 {
+		t.Error("the asset was served without a redirect; this fake must mirror GitHub, which " +
+			"redirects release assets to objects.githubusercontent.com")
+	}
+	if f.hits["asset"] == 0 {
+		t.Error("the redirect was never followed")
+	}
+}
