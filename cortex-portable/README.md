@@ -369,6 +369,16 @@ traffic with a published CA.
 
 ---
 
+## Building it yourself
+
+```sh
+./scripts/build.sh          # -> bin/cortex-portable
+```
+
+One command, from any directory. It needs nothing on your `PATH` and nothing exported;
+pass a version as the first argument and an output path as the second. `make build` does
+the same where `make` is really make — on macOS it is often an Xcode shim.
+
 ## Commands
 
 ```

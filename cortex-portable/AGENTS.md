@@ -85,12 +85,21 @@ Break any of these and the project loses the thing that makes it worth having.
 ## Build and test
 
 ```sh
-make build            # bin/cortex-portable
+./scripts/build.sh                      # THE build command: bin/cortex-portable
+./scripts/build.sh v0.10.4-portable.7   # ...stamped as a version
+./scripts/build.sh dev ~/bin/cp         # ...and written elsewhere
+make build            # the same thing, when make is really make
 make check            # gofmt, vet, tidy -diff, every test
 make test-e2e         # the port-bound tests (needs 47800-47804 free)
 make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
 ./scripts/demo.sh     # a guided walkthrough with a stub model endpoint
 ```
+
+**Use `scripts/build.sh`.** It needs nothing exported and no `go` on `PATH`, works from
+any directory, and sets everything the Makefile exports — which is the point, because
+running the `go build` line by hand went wrong three ways in one session: `GOWORK=off`
+dropped, `CGO_ENABLED=0` dropped (which silently produces a binary whose `version` says
+cgo **enabled**, unlike every release), and the tags passed as one shell word.
 
 - **`GOWORK=off` is required** for every `go` command here. The Makefile exports it.
 - **Build tags are required.** They live in `.build-tags`, read by the Makefile. A build
@@ -99,9 +108,10 @@ make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
 - **The e2e tests bind fixed ports** and skip, with a message, when something holds them.
   A skipped suite looks like a passing one in the summary line: check for `SKIP`.
 - **`make` on macOS may be an Xcode shim, and in this sandbox it always is.** It fails
-  with `xcode-select: error: unable to read data link at '/var/select/developer_dir'`, so
-  every `make` target above has to be run as the `go` commands from the Makefile. Two
-  details are easy to drop when doing that by hand:
+  with `xcode-select: error: unable to read data link at '/var/select/developer_dir'`
+  before reading a line of the Makefile. `scripts/build.sh` exists for exactly this; for
+  the check targets, run the `go` commands directly. Two details are easy to drop when
+  doing that by hand:
 
   ```sh
   TAGS=(-tags "$(cat .build-tags)")          # an ARRAY -- see the zsh note below
@@ -137,6 +147,7 @@ list to read before changing anything nearby.
 | **`/dev/fd/N` is not a private copy of the file on macOS** | It shares the parent's file description, offset included, so a child's **second** read returns 0 bytes. An unlinked temp file passed as `/dev/fd/N` looked like the perfect no-trace CA and is unusable; `childca` writes a real file and removes it. The regression test is named after the failure |
 | **A case-insensitive filesystem makes two names one file** | macOS APFS is case-insensitive by default, so `<target>-old` and `<target>-OLD` are the SAME file: `os.Lstat` on the lower-case name finds the upper-case one and `os.Remove` deletes it. A `PruneKept` test asserting that a differently-cased neighbour survives therefore passes on Linux and fails here, which is a test measuring the environment rather than the behaviour. No code can tell the two apart; the test says so instead of asserting either way |
 | **A release tag for the commit you are documenting may already exist** | Five statements were written saying the updater merge "ships in v0.10.4-portable.5" — and `.5` had already been tagged and released from the *previous* commit, with both binaries still in it. `git tag -l 'portable-v*' \| sort -V` before writing "from version N on", and remember the tag can be pushed between one session and the next |
+| **`/usr/bin/git` and `/bin/sh` are Xcode shims too** | The same `xcode-select` denial as `make`, and both bite indirectly. `go build` shells out to `git` to stamp VCS info, so a build with only `/usr/bin` on `PATH` fails with **`error obtaining VCS status: exit status 1`** — which says nothing about git being a shim. And a `#!/bin/sh` script cannot start at all, because `/bin/sh` resolves through `/private/var/select/sh`; every script here uses `#!/usr/bin/env bash`. `scripts/build.sh` passes `-buildvcs=false`, which is safe because nothing in this program reads `vcs.*` |
 | **`release.Repo` is stamped by the workflow, not by the source** | The release build passes `-X …/internal/release.Repo=${{ github.repository }}`. A binary built locally resolves updates against the source default instead, so `update --check` from `make build` reports on whatever that constant says — not on your fork. It was on the updater's build only until the merge, which would have left the merged binary looking in the wrong place |
 | **`os.Stdin.Stat()` cannot tell a terminal from `/dev/null`** | Both are character devices, so `ModeCharDevice` answers yes to `cmd < /dev/null` and the prompt is printed to nobody. Only an `ioctl` distinguishes them, and that means `x/term`, which `go mod tidy -diff` gates against. So do not *detect* an answerer — **observe whether an answer arrived**, which is what `ask()` returns |
 
