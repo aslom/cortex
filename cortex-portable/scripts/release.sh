@@ -4,7 +4,7 @@
 # explicit yes -- tag and push.
 #
 #   scripts/release.sh                 # check and build. Pushes NOTHING
-#   scripts/release.sh --yes           # ...and then tag and push
+#   scripts/release.sh --yes           # ...then tag, push, AND watch it publish
 #   scripts/release.sh --version V     # override the computed version
 #   scripts/release.sh --skip-tests    # when you have just run them yourself
 #   scripts/release.sh --no-build      # checks and the plan only
@@ -147,6 +147,14 @@ watch_run() {
 	say "  https://github.com/$repo_slug/actions/workflows/$workflow_file"
 	last=""
 	tries=0
+	waited=0
+	# The appearance phase gets its OWN, much shorter bound. A run that never appears is
+	# not a slow build, it is a workflow that did not trigger -- and the likeliest cause
+	# is a tag the trigger does not match. `portable-v*` is the pattern precisely because
+	# a bare vX.Y.Z would instead set off upstream cortex's own release machinery, so
+	# getting this wrong is a real and recoverable mistake. Spending ten minutes saying
+	# "waiting..." before mentioning it would be the worst of both.
+	appear_limit=12 # x10s = two minutes
 	while [ "$tries" -lt 60 ]; do
 		tries=$((tries + 1))
 		if ! curl -fsS "$api/actions/workflows/$workflow_file/runs?branch=$wtag&per_page=1" >"$tmp" 2>/dev/null; then
@@ -158,6 +166,19 @@ watch_run() {
 		fi
 		count=$(sed -n 's/.*"total_count": *\([0-9]*\).*/\1/p' <"$tmp" | head -1)
 		if [ "${count:-0}" = 0 ]; then
+			waited=$((waited + 1))
+			if [ "$waited" -gt "$appear_limit" ]; then
+				say ""
+				say "  no run for $wtag after $((appear_limit * 10))s, so the workflow probably did"
+				say "  not trigger. The release workflow fires on tags matching 'portable-v*';"
+				say "  a tag outside that pattern starts nothing here (and a bare vX.Y.Z would"
+				say "  start upstream cortex's own release machinery instead)."
+				say ""
+				say "  The tag IS pushed. Check, and delete it if it was wrong:"
+				say "    https://github.com/$repo_slug/actions"
+				say "    git -C $repo push origin :refs/tags/$wtag"
+				return 1
+			fi
 			[ "$last" = waiting ] || say "  waiting for the run to appear..."
 			last=waiting
 			sleep 10
@@ -429,7 +450,17 @@ git push origin "$tag"
 say "pushed $tag"
 
 if [ "$watch_after" = yes ]; then
-	watch_run "$tag"
+	# The push succeeded whatever the watch says, so the distinction is reported rather
+	# than collapsed into this script's exit code alone.
+	if watch_run "$tag"; then
+		say ""
+		say "done: $tag is tagged, pushed, built and published."
+	else
+		say ""
+		say "$tag is tagged and pushed, but the watch above did not see it published."
+		say "The push is not in doubt; what happened after it is."
+		exit 1
+	fi
 else
 	say ""
 	say "not watching (--no-watch). To watch it later:"
