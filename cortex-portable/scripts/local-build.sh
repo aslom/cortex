@@ -64,4 +64,16 @@ mkdir -p "$(dirname -- "$out")"
 "$GO_BIN" build -tags "$GO_TAGS" -trimpath -buildvcs=false -ldflags="$ldflags" -o "$out" ./cmd/cortex-portable
 
 printf '\nbuilt %s\n' "$out"
-"$out" version | sed 's/^/  /'
+
+# Only run it when it is for THIS machine. Asking a cross-compiled binary for its version
+# fails with "cannot execute binary file: Exec format error" -- and under `set -e` that
+# ends the script, so a release build died on the third platform. darwin/amd64 on an
+# arm64 host hid the bug by succeeding through Rosetta, which is why it surfaced at
+# linux/amd64 rather than at the first cross target.
+host_os=$("$GO_BIN" env GOHOSTOS)
+host_arch=$("$GO_BIN" env GOHOSTARCH)
+if [ "${GOOS:-$host_os}" = "$host_os" ] && [ "${GOARCH:-$host_arch}" = "$host_arch" ]; then
+	"$out" version | sed 's/^/  /'
+else
+	printf '  for %s/%s -- not run, it does not execute here\n' "${GOOS:-$host_os}" "${GOARCH:-$host_arch}"
+fi

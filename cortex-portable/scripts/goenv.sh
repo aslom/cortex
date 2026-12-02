@@ -112,7 +112,9 @@ usable_cache() {
 }
 
 if [ -n "${GOMODCACHE:-}" ]; then
-	echo "note: module cache $GOMODCACHE (from the environment)" >&2
+	# GOENV_QUIET: a caller that has already chosen and announced a cache -- release.sh
+	# running four inner builds -- does not need it restated four more times.
+	[ -n "${GOENV_QUIET:-}" ] || echo "note: module cache $GOMODCACHE (from the environment)" >&2
 else
 	ambient=$("$GO_BIN" env GOMODCACHE 2>/dev/null || true)
 	picked=""

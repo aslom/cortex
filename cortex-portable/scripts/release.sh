@@ -253,7 +253,7 @@ else
 		rm -rf "$stage"
 		mkdir -p "$stage"
 		printf '  %s/%s\n' "$os" "$arch"
-		VERSION="$next" GOOS="$os" GOARCH="$arch" \
+		VERSION="$next" GOOS="$os" GOARCH="$arch" GOENV_QUIET=1 \
 			"$root/scripts/local-build.sh" "$next" "$stage/cortex-portable" >/dev/null
 		# Also under the Makefile's own name, for anyone who has used `make release`.
 		cp "$stage/cortex-portable" "$dist/cortex-portable-$os-$arch"
