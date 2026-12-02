@@ -23,6 +23,16 @@ it from three documents.
 |---|---|---|
 | **Anonymous usage stats** — first-run consent, device id, counters, crash capture | §7 of this file, and `internal/stats` (consent record and device id exist; the prompt, the counters and the crash capture do not) | The design decisions are made (opt-**in**, everything inside the portable directory, re-ask only when the field set grows). What is missing is the wiring and, more importantly, somewhere to send to — see below |
 | **A place to receive stats** | nothing yet | The open question. A collector means a server, a privacy policy and a host. The local-file-plus-explicit-send shape needs none of those and is the honest first step |
+
+The full design is now written up in [`telemetry-design.md`](telemetry-design.md), against
+[rossoctl/cortex#2246](https://github.com/rossoctl/cortex/issues/2246): three states rather
+than a boolean (`off` / `local` / `shared`, with `local` the default), everything recorded
+on disk from the first run so the consent prompt can *show* data rather than describe it,
+flag names without values, buckets instead of counts and timestamps, a closed enumeration
+of error causes instead of messages, and a send ledger that makes duplicates impossible
+without retries. It also records what was taken from GitHub CLI's telemetry and what was
+refused — their 1% default sampling and their opt-out default being the two main
+refusals.
 | **The upstream conformance test** | design §2.5 | The largest correctness gap: the forward proxy is configured by nine struct-field assignments with usable zero values, so a tenth added upstream compiles here and silently loses a behaviour |
 | **The two-sandbox seatbelt suite** | design §8 | `sandbox-exec` is shimmed in the environment this was built in, so the profiles were never run against anything real |
 | **`--export-dir`** | design §6.7.3 | The records live in the directory and `rm` deletes them; this is how a trial's measurements outlive it |

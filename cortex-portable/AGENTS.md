@@ -162,7 +162,11 @@ internal/updater/        identifying a running instance and swapping a binary.
                          write here, and the reason `update` prints a plan
 internal/version/        the version scheme and its ordering
 internal/cliflags/       an unknown flag turned into a useful message
-internal/stats/          opt-in anonymous counters. Nothing imports it yet
+internal/stats/          opt-in anonymous counters. Nothing imports it yet.
+                         The design is docs/telemetry-design.md (issue #2246);
+                         it adds a WRITER and a network client, so read §8 of
+                         that file -- it names the guard rules it needs -- before
+                         wiring any of it up
 internal/guard/          tests only: the structural guarantees
 test/agentsim/           a simulated agent — reads only its environment
 test/fakebin/            a stand-in binary, so a handoff can be proven
