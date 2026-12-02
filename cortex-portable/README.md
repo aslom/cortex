@@ -372,12 +372,16 @@ traffic with a published CA.
 ## Building it yourself
 
 ```sh
-./scripts/build.sh          # -> bin/cortex-portable
+./scripts/local-build.sh    # -> bin/cortex-portable, for this machine
+./scripts/release.sh        # check everything and build all four platforms
 ```
 
-One command, from any directory. It needs nothing on your `PATH` and nothing exported;
-pass a version as the first argument and an output path as the second. `make build` does
-the same where `make` is really make — on macOS it is often an Xcode shim.
+One command each, from any directory. They need nothing on your `PATH` and nothing
+exported; `local-build.sh` takes a version as the first argument and an output path as the
+second. `release.sh` checks the upstream version, the working tree, the tags and the test
+suite, builds the four release tarballs with their checksums, and pushes **only** when
+given `--yes`. `make` does the same where `make` is really make — on macOS it is often an
+Xcode shim.
 
 ## Commands
 

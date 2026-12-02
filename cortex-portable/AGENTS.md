@@ -85,21 +85,30 @@ Break any of these and the project loses the thing that makes it worth having.
 ## Build and test
 
 ```sh
-./scripts/build.sh                      # THE build command: bin/cortex-portable
-./scripts/build.sh v0.10.4-portable.7   # ...stamped as a version
-./scripts/build.sh dev ~/bin/cp         # ...and written elsewhere
-make build            # the same thing, when make is really make
-make check            # gofmt, vet, tidy -diff, every test
-make test-e2e         # the port-bound tests (needs 47800-47804 free)
-make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
+./scripts/local-build.sh                      # THIS machine: bin/cortex-portable
+./scripts/local-build.sh v0.10.4-portable.7   # ...stamped as a version
+./scripts/local-build.sh dev ~/bin/cp         # ...and written elsewhere
+./scripts/release.sh                          # check + build 4 platforms. Pushes nothing
+./scripts/release.sh --yes                    # ...then tag and push
+make build / check / test-e2e / release       # the same, when make is really make
 ./scripts/demo.sh     # a guided walkthrough with a stub model endpoint
 ```
 
-**Use `scripts/build.sh`.** It needs nothing exported and no `go` on `PATH`, works from
-any directory, and sets everything the Makefile exports — which is the point, because
+**Use the scripts, not `make`.** They need nothing exported and no `go` on `PATH`, work
+from any directory, and set everything the Makefile exports — which is the point, because
 running the `go build` line by hand went wrong three ways in one session: `GOWORK=off`
 dropped, `CGO_ENABLED=0` dropped (which silently produces a binary whose `version` says
 cgo **enabled**, unlike every release), and the tags passed as one shell word.
+
+| | |
+|---|---|
+| `scripts/goenv.sh` | **sourced, not run.** Finds a toolchain and a usable module cache, exports what the Makefile exports. One copy, because two would drift silently |
+| `scripts/local-build.sh` | host only, which is what the name says. Named `build.sh` once, which did not |
+| `scripts/release.sh` | the whole release: upstream-version check, the five preconditions, gofmt/vet/tidy/tests, all four platforms with tarballs and checksums, then the plan. **Pushes only with `--yes`**, because pushing the tag publishes a release |
+
+`release.sh`'s local build is a **rehearsal** — CI rebuilds from the tag and that is what
+ships. Building first means a wrong version or a missing platform shows up before the tag
+exists, rather than leaving a tag with no release under it.
 
 - **`GOWORK=off` is required** for every `go` command here. The Makefile exports it.
 - **Build tags are required.** They live in `.build-tags`, read by the Makefile. A build
