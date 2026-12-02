@@ -27,3 +27,6 @@
 .cortex-portable/
 
 .DS_Store
+
+# A module cache, only created when the ambient GOPATH is unreachable (scripts/build.sh).
+/.gopath/

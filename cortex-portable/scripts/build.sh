@@ -110,6 +110,45 @@ if [ ! -w "${TMPDIR:-/tmp}" ]; then
 	echo "note: ${TMPDIR} is being used for temporary files" >&2
 fi
 
+# # The module cache has to be REACHABLE, which is not the same as configured
+#
+# A GOPATH pointing outside the sandbox this project is developed in produces one of the
+# most misleading errors available:
+#
+#   no required module provides package github.com/go-jose/go-jose/v4; to add it:
+#       go get github.com/go-jose/go-jose/v4
+#
+# That module IS required -- it is in go.mod as an indirect dependency, and go.sum has
+# it. What actually happened is that `go` downloaded it into a cache the sandbox denies
+# (`Operation not permitted`), could not read it back, and reported the symptom as a
+# missing requirement. Following its advice and running `go get` would edit go.mod for
+# no reason.
+#
+# So: ask go where its cache is, check we can actually read it, and fall back to one we
+# can when we cannot. Only when it is unreachable -- a working cache is left alone,
+# because discarding a populated one means re-downloading fifty modules.
+modcache=$("$go_bin" env GOMODCACHE 2>/dev/null || true)
+# The test is "can I create it AND list it", not "-d". When the sandbox denies a path,
+# stat fails, so `[ -d ... ]` is FALSE and a check requiring it skips the very case it
+# was written for -- which is what happened on the first attempt. mkdir -p also keeps a
+# machine whose cache simply does not exist yet from taking the fallback path.
+if [ -n "$modcache" ] && ! { mkdir -p "$modcache" 2>/dev/null && ls "$modcache" >/dev/null 2>&1; }; then
+	for alt in "$root/../../go/pkg/mod" "$root/../../../go/pkg/mod"; do
+		if [ -d "$alt" ] && ls "$alt" >/dev/null 2>&1; then
+			GOMODCACHE=$(CDPATH= cd -- "$alt" && pwd)
+			export GOMODCACHE
+			echo "note: $modcache cannot be read here; using $GOMODCACHE" >&2
+			break
+		fi
+	done
+	if [ "${GOMODCACHE:-}" = "$modcache" ] || [ -z "${GOMODCACHE:-}" ] || [ "${GOMODCACHE:-}" = "$modcache" ]; then
+		GOMODCACHE="$root/.gopath/pkg/mod"
+		mkdir -p "$GOMODCACHE"
+		export GOMODCACHE
+		echo "note: $modcache cannot be read here; using $GOMODCACHE (first build will download)" >&2
+	fi
+fi
+
 cd "$root"
 
 # The build tags are REQUIRED, not optional: a build with none registers no plugins and
