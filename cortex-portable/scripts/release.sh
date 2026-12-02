@@ -8,6 +8,8 @@
 #   scripts/release.sh --version V     # override the computed version
 #   scripts/release.sh --skip-tests    # when you have just run them yourself
 #   scripts/release.sh --no-build      # checks and the plan only
+#   scripts/release.sh --watch         # watch the newest release build, and stop
+#   scripts/release.sh --yes --no-watch  # push, do not wait around
 #
 # # Why the default pushes nothing
 #
@@ -57,12 +59,16 @@ git() { command git -C "$repo" "$@"; }
 approve=no
 skip_tests=no
 do_build=yes
+watch_after=yes
+mode=release
 want_version=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--yes | -y) approve=yes ;;
 	--skip-tests) skip_tests=yes ;;
 	--no-build) do_build=no ;;
+	--watch) mode=watch ;;
+	--no-watch) watch_after=no ;;
 	--version)
 		shift
 		want_version=${1:-}
@@ -84,6 +90,111 @@ say() { printf '%s\n' "$*"; }
 fail() {
 	printf '\nrelease.sh: %s\n' "$*" >&2
 	exit 1
+}
+
+# ------------------------------------------------------------------------- watch ----
+#
+# # Why this does not use the gh CLI
+#
+# The hints this script used to print did not work, in three different ways at once:
+# `gh` needs to be run inside the repository (it reads the remote from git), it needs a
+# default repo chosen when there is more than one remote -- and this fork has `origin`
+# and `upstream` -- and it looks a workflow up by its DISPLAY NAME, so
+# `--workflow 'cortex-portable release'` answered "could not find any workflows named".
+#
+# None of that is needed. The repository is public, and GitHub's REST API serves both
+# the workflow runs and the release to an unauthenticated curl. The workflow is addressed
+# by its FILE NAME, which is stable, and the run is filtered by `branch=<tag>` -- a tag
+# push records the tag in head_branch -- so the answer is exactly one run and the fields
+# can be read without a JSON parser.
+#
+# Unauthenticated means the API's 60-requests-an-hour-per-IP limit applies, shared behind
+# a NAT. Polling every 15s for a five-minute build is twenty requests, and a rate limit
+# is reported rather than mistaken for a failed build.
+workflow_file=cortex-portable-release.yml
+
+# slug turns the origin URL into owner/name, for both spellings git uses.
+slug() {
+	git remote get-url origin 2>/dev/null |
+		sed -e 's|^git@[^:]*:||' -e 's|^https://[^/]*/||' -e 's|\.git$||'
+}
+
+# jget reads one flat field. jq where there is one -- macOS ships it at /usr/bin/jq --
+# and sed otherwise. NOT python3: /usr/bin/python3 is an Xcode shim in this project's
+# sandbox and fails like /usr/bin/make and /usr/bin/git do.
+jget() {
+	# $1 file, $2 field
+	if command -v jq >/dev/null 2>&1; then
+		jq -r ".workflow_runs[0].$2 // .$2 // empty" <"$1" 2>/dev/null
+	else
+		sed -n "s/.*\"$2\": *\"\([^\"]*\)\".*/\1/p" <"$1" | head -1
+	fi
+}
+
+watch_run() {
+	wtag=$1
+	repo_slug=$(slug)
+	if [ -z "$repo_slug" ]; then
+		say "  cannot tell which GitHub repository this is; skipping the watch"
+		return 0
+	fi
+	api="https://api.github.com/repos/$repo_slug"
+	tmp="${TMPDIR:-/tmp}/release-watch.$$"
+	trap 'rm -f "$tmp"' EXIT
+
+	say ""
+	say "watching $repo_slug for $wtag"
+	say "  https://github.com/$repo_slug/actions/workflows/$workflow_file"
+	last=""
+	tries=0
+	while [ "$tries" -lt 60 ]; do
+		tries=$((tries + 1))
+		if ! curl -fsS "$api/actions/workflows/$workflow_file/runs?branch=$wtag&per_page=1" >"$tmp" 2>/dev/null; then
+			# A 403 here is almost always the rate limit, which must not read as a
+			# failed build.
+			say "  the API did not answer (rate limit, or no network). Open it yourself:"
+			say "    https://github.com/$repo_slug/actions"
+			return 0
+		fi
+		count=$(sed -n 's/.*"total_count": *\([0-9]*\).*/\1/p' <"$tmp" | head -1)
+		if [ "${count:-0}" = 0 ]; then
+			[ "$last" = waiting ] || say "  waiting for the run to appear..."
+			last=waiting
+			sleep 10
+			continue
+		fi
+		status=$(jget "$tmp" status)
+		conclusion=$(jget "$tmp" conclusion)
+		url=$(sed -n 's|.*"html_url": *"\(https://github.com/[^"]*/actions/runs/[0-9]*\)".*|\1|p' <"$tmp" | head -1)
+		if [ "$status" != "$last" ]; then
+			say "  $status${conclusion:+ ($conclusion)}"
+			last="$status"
+		fi
+		if [ "$status" = completed ]; then
+			say "  $url"
+			if [ "$conclusion" != success ]; then
+				fail "the release build concluded \"$conclusion\"; the tag exists but nothing was published"
+			fi
+			break
+		fi
+		sleep 15
+	done
+
+	# The run succeeding is not the same as the release existing with its assets on it,
+	# and the second is what a user downloads.
+	say ""
+	if curl -fsS "$api/releases/tags/$wtag" >"$tmp" 2>/dev/null; then
+		assets=$(grep -c '"browser_download_url"' <"$tmp" || true)
+		say "published $wtag with $assets asset(s)"
+		sed -n 's|.*"browser_download_url": *"\([^"]*\)".*|  \1|p' <"$tmp"
+		# Four tarballs and checksums.txt. A short count means a platform did not upload.
+		[ "$assets" = 5 ] || say "  NOTE: expected 5 (four tarballs and checksums.txt)"
+	else
+		say "the run finished but $wtag has no release yet; GitHub can lag a few seconds:"
+		say "  https://github.com/$repo_slug/releases/tag/$wtag"
+	fi
+	rm -f "$tmp"
+	trap - EXIT
 }
 
 prefix=portable-
@@ -137,6 +248,18 @@ fi
 tag="${prefix}${next}"
 say "  tag             $tag"
 say ""
+
+# --watch is about a release that EXISTS, so it watches the newest tag rather than the
+# next one -- which is what somebody who has just pushed wants, and what the computed
+# "next" is deliberately not.
+if [ "$mode" = watch ]; then
+	wanted=${want_version:-$newest}
+	if [ -z "$wanted" ]; then
+		fail "there is no release to watch yet"
+	fi
+	watch_run "${prefix}${wanted}"
+	exit 0
+fi
 
 # ------------------------------------------------------------------------- checks ----
 problems=0
@@ -303,7 +426,12 @@ fi
 git tag -a "$tag" -m "cortex-portable $next"
 say "tagged $tag"
 git push origin "$tag"
-say ""
-say "pushed. Watch it:"
-say "    gh run watch \"\$(gh run list --workflow 'cortex-portable release' --limit 1 --json databaseId -q '.[0].databaseId')\""
-say "    gh release view $tag"
+say "pushed $tag"
+
+if [ "$watch_after" = yes ]; then
+	watch_run "$tag"
+else
+	say ""
+	say "not watching (--no-watch). To watch it later:"
+	say "    $0 --watch --version $next"
+fi
