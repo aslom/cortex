@@ -98,8 +98,22 @@ make release          # darwin/{arm64,amd64}, linux/{amd64,arm64}
   says so rather than letting you find out at boot.
 - **The e2e tests bind fixed ports** and skip, with a message, when something holds them.
   A skipped suite looks like a passing one in the summary line: check for `SKIP`.
-- `make` on macOS may be an Xcode shim; if `make --version` fails, run the `go` commands
-  from the Makefile directly.
+- **`make` on macOS may be an Xcode shim, and in this sandbox it always is.** It fails
+  with `xcode-select: error: unable to read data link at '/var/select/developer_dir'`, so
+  every `make` target above has to be run as the `go` commands from the Makefile. Two
+  details are easy to drop when doing that by hand:
+
+  ```sh
+  TAGS=(-tags "$(cat .build-tags)")          # an ARRAY -- see the zsh note below
+  gofmt -l ./cmd ./internal ./test
+  go vet "${TAGS[@]}" ./...
+  go mod tidy -diff
+  go test "${TAGS[@]}" -p 1 -count=1 ./...   # -p 1 because the e2e suite binds fixed ports
+  ```
+
+  `-p 1` is in the Makefile for a reason: without it the port-bound packages can run
+  concurrently and take each other's ports. `-count=1` defeats the test cache, which
+  otherwise reports `(cached)` for a package whose inputs you only *think* you changed.
 - `make ca` regenerates the embedded CA. Read `scripts/gen-ca.sh` before you do:
   rotating it re-points every client configured against the old one, and every
   already-downloaded binary keeps the old one anyway.
@@ -121,6 +135,9 @@ list to read before changing anything nearby.
 | **The bridge tunnels Go clients on macOS** | By design upstream (`ClientTrust`), because a Go binary cannot be pointed at a CA file by environment there. Their requests are recorded as tunnels; bodies are not read |
 | **`ps` sees nothing inside a macOS seatbelt sandbox** | Measured: `ps -A` prints no rows and `ps -p <pid>` answers `operation not permitted`, while the ports are plainly bound. An orphaned server held 47800–47804 invisibly and failed a neighbouring test. This is why `run` records `<dir>/cortex-portable.pid` — in a sandbox it is the only way to reach the process |
 | **`/dev/fd/N` is not a private copy of the file on macOS** | It shares the parent's file description, offset included, so a child's **second** read returns 0 bytes. An unlinked temp file passed as `/dev/fd/N` looked like the perfect no-trace CA and is unusable; `childca` writes a real file and removes it. The regression test is named after the failure |
+| **A case-insensitive filesystem makes two names one file** | macOS APFS is case-insensitive by default, so `<target>-old` and `<target>-OLD` are the SAME file: `os.Lstat` on the lower-case name finds the upper-case one and `os.Remove` deletes it. A `PruneKept` test asserting that a differently-cased neighbour survives therefore passes on Linux and fails here, which is a test measuring the environment rather than the behaviour. No code can tell the two apart; the test says so instead of asserting either way |
+| **A release tag for the commit you are documenting may already exist** | Five statements were written saying the updater merge "ships in v0.10.4-portable.5" — and `.5` had already been tagged and released from the *previous* commit, with both binaries still in it. `git tag -l 'portable-v*' \| sort -V` before writing "from version N on", and remember the tag can be pushed between one session and the next |
+| **`release.Repo` is stamped by the workflow, not by the source** | The release build passes `-X …/internal/release.Repo=${{ github.repository }}`. A binary built locally resolves updates against the source default instead, so `update --check` from `make build` reports on whatever that constant says — not on your fork. It was on the updater's build only until the merge, which would have left the merged binary looking in the wrong place |
 | **`os.Stdin.Stat()` cannot tell a terminal from `/dev/null`** | Both are character devices, so `ModeCharDevice` answers yes to `cmd < /dev/null` and the prompt is printed to nobody. Only an `ioctl` distinguishes them, and that means `x/term`, which `go mod tidy -diff` gates against. So do not *detect* an answerer — **observe whether an answer arrived**, which is what `ask()` returns |
 
 ## Layout, and why the boundaries exist
@@ -226,7 +243,9 @@ tests create the directory in a first run and reuse it.
   now live in `cmd/cortex-portable/help.go`'s `cmdFlags`, which both sides read, and a
   test walks every command's own `--help`. The path a developer uses is not the path a
   user takes, so the obvious spellings are the untested ones — `--version`, `-V`, `-v`
-  and `version` all answer, in both binaries.
+  and `version` all answer. (This said "in both binaries" until updating became a
+  subcommand; `release.Executable` still tries `--version` as a fallback, because
+  `update --to` can be pointed at a release that only knew the flag.)
 - **A diagnostic that guesses is worse than one that quotes.** An empty `export` printed
   nothing at all while `clientenv.ExportLag`, written to explain exactly that, was
   referenced by nothing. If a refusal or an empty result has a known cause, print it.
@@ -269,7 +288,13 @@ conclusion at least once:
   `kill -INT "$(cat <dir>/cortex-portable.pid)"`.
 - `/tmp` — denied. `os.TempDir()` answers `$TMPDIR` first, which is why `childca` falls
   back to the live directory when the temp directory cannot be written.
-- `~/.ssh` — commits cannot be SSH-signed here.
+- `~/.ssh` — commits cannot be SSH-signed here, so commit with
+  `git -c commit.gpgsign=false commit -s`. Unsigned is accepted for this project; keep
+  `-s`, which is the DCO sign-off and unrelated to cryptographic signing.
+- **Process substitution is denied.** `diff <(a) <(b)` fails with
+  `/dev/fd/11: Operation not permitted`, which reads like a `diff` problem and is not one.
+  Write both sides to files under `.tmp/` and diff those. (Different cause from the
+  `/dev/fd/N` row in the traps table, same surprise.)
 - A running instance elsewhere holds 47800–47804, which **skips** the port-bound tests.
 
 Say which of these applied. A summary line of `ok` next to a skipped suite is the easiest
@@ -279,9 +304,13 @@ And two ways the shell itself has produced a wrong answer here:
 
 - **`$?` after a pipe is the pipe's status**, not the command's. This has cost time three
   times in this project. Measure without pipes, or use `${pipestatus[1]}`.
-- **zsh does not word-split an unquoted parameter expansion**, unlike bash. `$cmd $args`
-  passes `"--latest --check"` as **one** argument, which produced a convincing but
-  entirely fake exit 2. Use an array, or write the flags out.
+- **zsh does not word-split an unquoted parameter expansion**, unlike bash. Hit four
+  times now, most recently as `TAGS="-tags $(cat .build-tags)"; go vet $TAGS ./...`, which
+  fails with **`flag provided but not defined: -tags include_plugin_…`** — an error that
+  names the flag and never hints that the whole string arrived as one argument. Use an
+  array: `TAGS=(-tags "$(cat .build-tags)")` then `"${TAGS[@]}"`. The first time, `$cmd
+  $args` passed `"--latest --check"` as **one** argument and produced a convincing but
+  entirely fake exit 2.
 
 Finally: **two observations taken at different times are not a comparison.** `export` was
 nearly reported as broken because the `curl` that "disproved" it ran after the archive had
