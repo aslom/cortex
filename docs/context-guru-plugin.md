@@ -48,6 +48,10 @@ provider has cached stays the same.
 
 - Where: `~/.cortex/context-guru-state.db` on a local install. Otherwise
   `<user cache dir>/cortex/context-guru-state.db` (`$XDG_CACHE_HOME`, or `~/.cache` on Linux).
+  `state_db_path` (string) overrides this with an exact file path, for a host where neither
+  default location is writable (a sandbox, an embedded install). Unlike the default, a
+  `state_db_path` that cannot be opened is a config error at `Configure`, not a silent fallback
+  to memory: naming a path is asking for proof the write happened.
 - In a cluster: the file is lost when the pod's filesystem is replaced (a reschedule, a
   rollout, a pod delete). It survives config reloads, which run inside the same process. A
   container restart (the process exited) also gets a new writable layer, so the file survives
@@ -110,6 +114,13 @@ The accountant thread follows from it:
 - A prefix-continuity thread is the engine's id, `p:<hash>`. If it continues another thread by content (an edited turn, a rewind), that thread is its parent.
 
 The plugin finds the thread once, at the start of `OnRequest`. The keep-alive keeper, the 1-hour cache choice, the engine, the accountant and `OnFinish` all use that one thread. After the pipeline, the plugin clears a stale keep-alive candidate on that thread, as `context-guru-proxy` does (`offload.ClearStaleKeepAliveCandidate`). The thread state is in memory, one tracker per plugin instance. A config hot-reload drops it.
+
+The plugin also gives the engine a cache clock (`apply.Opts.Tracker`, a `modes.Tracker`, one per plugin instance). With it the engine knows how long each thread was idle and when its cache expired, so it can tell a cold request from a warm one. The sweep needs that to apply a held answer on a cold request. Without the clock, every request read as warm (`IdleMs` -1, `ColdCache` false) and no held answer was applied ([#2277](https://github.com/rossoctl/cortex/issues/2277), [context-guru#1611](https://github.com/rossoctl/context-guru/issues/1611)).
+
+- The clock has no last-seen lookup (`modes.Tracker.SetLastSeen`). `context-guru-proxy` reads that time from its dashboard database. Cortex has no such database.
+- So after a restart or a config hot-reload, the tracker's start-time rule answers for a thread it has not seen yet. Its grace is the cache lifetime that the request body asks for (5 minutes, or 1 hour). Inside the grace, the first request on a thread reads as fully cached, and the engine does not edit it.
+- **Known gap ([#2281](https://github.com/rossoctl/cortex/issues/2281)).** If the provider entry is at 1 hour but the request body asks for 5 minutes, a request 5 to 60 minutes after a restart reads as warm with no cached prefix. The engine can then rewrite a prefix that the provider still holds, which costs one cache write for that thread. Only the opt-in strategies `1-hour-on-wait` and `1-hour-always` store such a 1-hour entry. `cache.strategy: auto` does not.
+- The cold verdict itself survives a restart: the engine also reads the thread's last request time from its own store, which is on disk when the state database is attached. If the store is in memory only (the state database is off, or it failed open to memory), the first request after a restart has no idle time (`IdleMs` -1) and reads as warm.
 
 After each response, `OnFinish` runs context-guru's `lifecycle.Finish`, with the session and thread that the engine used on the request. It does these steps:
 

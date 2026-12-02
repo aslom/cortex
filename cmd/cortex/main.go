@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -377,7 +378,13 @@ func main() {
 		"with -local: create the built-in config (and its directory) if absent, then exit")
 	caDir := flag.String("ca-dir", "",
 		"CA directory for --local (auto-generated); defaults to ~/"+cortexDirName+"/"+caDirName)
+	metricsPush := flag.String("metrics-push", "",
+		"with -local, for a config it writes new: on (the built-in default) or off. An existing config is kept as it is")
 	flag.Parse()
+	// Whether --metrics-push was given at all, so an empty --metrics-push= is refused
+	// rather than read as the default.
+	metricsPushGiven := false
+	flag.Visit(func(f *flag.Flag) { metricsPushGiven = metricsPushGiven || f.Name == "metrics-push" })
 	if *supervise {
 		// Before anything binds: this process starts a child that does the real work.
 		if err := runSupervisor("supervise"); err != nil {
@@ -437,7 +444,10 @@ func main() {
 		localStatePath = filepath.Join(absCortex, clientstate.RelPath)
 		// Drive the normal file-based load + hot-reload path, so editing the
 		// config reloads live.
-		p, werr := writeBuiltinConfig(absCortex, absCA)
+		// Every fresh config says what its metrics push sends and how to stop it, on
+		// every OS and with --write-config too: agentop setup ignores the output of a
+		// --write-config that succeeds and prints the same lines under its own row.
+		p, werr := prepareLocalConfig(os.Stdout, absCortex, absCA, *metricsPush, metricsPushGiven, os.Getenv, runtime.GOOS)
 		if werr != nil {
 			log.Fatalf("--local: %v", werr)
 		}
@@ -449,10 +459,11 @@ func main() {
 		// for `agentop service install` to load. Exiting here keeps one source of truth
 		// for the built-in config instead of teaching agentop to write it too.
 		if *writeConfigOnly {
-			// Silent on success. This runs from install.sh, which reports progress
-			// itself; a structured INFO line with timestamps and key=value pairs in the
-			// middle of that output reads like something went wrong. Failures still
-			// surface — writeBuiltinConfig's error is fatal above.
+			// No log line on success. This runs from installers, which report progress
+			// themselves; a structured INFO line with timestamps and key=value pairs in
+			// the middle of that output reads like something went wrong. The plain
+			// notice above is the one exception. Failures still surface:
+			// writeLocalConfig's error is fatal above.
 			return
 		}
 		slog.Info("local mode — using the built-in config; edit it to hot-reload",
@@ -461,10 +472,30 @@ func main() {
 		log.Fatal("--ca-dir only applies with --local")
 	} else if *writeConfigOnly {
 		log.Fatal("--write-config only applies with --local")
+	} else if metricsPushGiven {
+		log.Fatal("--metrics-push only applies with --local")
 	}
 
+	// builtin is the config of a start from the environment alone (builtinConfig), with no
+	// file to load, watch or reload.
+	var builtin []byte
+	configName := *configPath
 	if *configPath == "" {
-		log.Fatal("--config is required (or use --local for a built-in local config)")
+		b, ok, err := builtinConfig(os.Getenv, os.Environ, net.InterfaceAddrs)
+		if !ok {
+			log.Fatal("--config is required (or use --local for a built-in local config)")
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		builtin, configName = b, "built-in host-egress"
+		slog.Info("no --config: using the built-in host-egress config")
+	}
+	loadConfig := func() (*config.Config, error) {
+		if builtin != nil {
+			return config.Parse(builtin)
+		}
+		return config.Load(*configPath)
 	}
 	localInstall = startedFromLocalInstall(*configPath)
 
@@ -484,11 +515,11 @@ func main() {
 	// hot-reload). The Provider is captured by buildPipelines via closure
 	// so reload-time pipeline rebuilds inject the same Provider into
 	// freshly constructed plugin instances.
-	bootCfg, err := config.Load(*configPath)
+	bootCfg, err := loadConfig()
 	if err != nil {
-		log.Fatalf("failed to load config %q: %v", *configPath, err)
+		log.Fatalf("failed to load config %q: %v", configName, err)
 	}
-	slog.Debug("config loaded", "configPath", *configPath)
+	slog.Debug("config loaded", "configPath", configName)
 
 	// Build the SPIFFE Provider only when something actually consumes it —
 	// top-level mTLS (X509Source for the listeners) or a plugin whose identity
@@ -559,7 +590,7 @@ func main() {
 	// on every no-push path, same as stopMetricsPush being a no-op on those paths.
 	var pushMP metric.MeterProvider
 	buildPipelines := func() (*pipeline.Pipeline, *pipeline.Pipeline, *config.Config, error) {
-		c, err := config.Load(*configPath)
+		c, err := loadConfig()
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -707,8 +738,11 @@ func main() {
 	rld := reloader.New(*configPath, inboundH, outboundH, buildPipelines, cfg,
 		reloader.WithOnCommit(applyPricing),
 		reloader.WithExtraWatch(scriptFolders, scriptFingerprint))
-	if err := rld.Start(ctx); err != nil {
-		log.Fatalf("reloader: %v", err)
+	// A built-in config has no file to watch.
+	if builtin == nil {
+		if err := rld.Start(ctx); err != nil {
+			log.Fatalf("reloader: %v", err)
+		}
 	}
 	// After the first config is applied, so the list is combined with it from the start.
 	if localInstall && cfg.Pricing.BundledEnabled() {
@@ -948,10 +982,18 @@ func main() {
 	// through the egress guard when one is armed, so a bridged request is checked
 	// exactly like a plaintext one. No option when the guard is off: nil
 	// DialContext is the transport's default dialer.
-	var upOpts []tlsbridge.UpstreamOption
+	//
+	// And always through the own-listener check (egressguard.Self), guard or no guard: the
+	// forward proxy, its bridge and the praxis egress listener never relay a client to this
+	// process's own listeners: its API, health and stats ports are not upstreams. The ports are
+	// the reserved sockets', as bound (an ephemeral
+	// port included), read before any server takes its socket.
+	self := egressguard.NewSelf(listeners.ports())
+	var guardDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	if egress != nil {
-		upOpts = append(upOpts, tlsbridge.WithDialContext(egress.DialContext))
+		guardDial = egress.DialContext
 	}
+	upOpts := []tlsbridge.UpstreamOption{tlsbridge.WithDialContext(self.WrapDialContext(guardDial))}
 	var bridge *tlsbridge.Engine
 	if cfg.TLSBridge != nil && cfg.TLSBridge.Mode == "enabled" {
 		// CA is normally the operator-mounted cert-manager Secret (tls.crt/tls.key
@@ -1045,19 +1087,10 @@ func main() {
 			slog.Warn("tls-bridge: re-origination does NOT verify the upstream TLS cert", "upstream_insecure", true)
 		}
 		minter := tlsbridge.NewMinter(src, tlsbridge.MinterOpts{})
-		var ports map[int]bool // nil => NewDecision defaults to {443, 8443}
-		if len(cfg.TLSBridge.Ports) > 0 {
-			ports = make(map[int]bool, len(cfg.TLSBridge.Ports))
-			for _, p := range cfg.TLSBridge.Ports {
-				ports[p] = true
-			}
-		}
 		// A bad passthrough pattern is fatal rather than ignored: silently not
 		// matching presents as "the bridge broke my tool", with nothing tying the
 		// symptom back to the typo.
-		decision, derr := tlsbridge.NewDecision(tlsbridge.DecisionOpts{
-			Ports: ports, SkipHosts: cfg.TLSBridge.PassthroughHosts, FailClosed: cfg.TLSBridge.FailClosed,
-		})
+		decision, derr := tlsbridge.NewDecision(bridgeDecisionOpts(cfg.TLSBridge))
 		if derr != nil {
 			fatalf("tls-bridge: %v", derr)
 		}
@@ -1101,6 +1134,8 @@ func main() {
 				fatalf("creating transparent inbound proxy: %v", rerr)
 			}
 			rpSrv.Shared = sharedStore
+			// Never forwarded to this process's own listeners (egressguard.Self).
+			rpSrv.RefuseOwnListeners(self)
 			// Skipped for a local install: there is no iptables there, so nothing would
 			// ever be REDIRECTed to the listener and every request would fail closed.
 			if localInstall {
@@ -1115,6 +1150,7 @@ func main() {
 				fatalf("creating reverse proxy: %v", rerr)
 			}
 			rpSrv.Shared = sharedStore
+			rpSrv.RefuseOwnListeners(self)
 			httpServers = append(httpServers, bootstrap.ServeReverseProxyServer(
 				"reverse-proxy", rpSrv, listeners.take("reverse-proxy")))
 		}
@@ -1123,8 +1159,9 @@ func main() {
 	// The transparent (enforce-redirect) listener rides with the forward proxy;
 	// declared here so shutdown can close it whether or not the forward role ran.
 	var transparentLn *net.TCPListener
-	// The MOCA SBX VM control channel (env-only, #1477): nil unless
-	// MOCA_EGRESS_CONTROL_SOCK is set. Like transparentLn, closed on shutdown.
+	// The MOCA SBX VM control channel (env-only, #1477): nil unless this is the
+	// hostegress build and MOCA_EGRESS_CONTROL_SOCK is set. Like transparentLn,
+	// closed on shutdown.
 	var vmCtrl vmControlServer
 	ctrlCfg, ctrlErr := resolveControlConfig(os.Getenv)
 	if ctrlErr != nil {
@@ -1142,7 +1179,7 @@ func main() {
 		gatewayToken = t
 	}
 	if roles[config.RoleForward] {
-		fpSrv, ferr := forwardproxy.NewServer(outboundH, sessions, fpMTLS, forwardproxy.WithEgressGuard(egress))
+		fpSrv, ferr := forwardproxy.NewServer(outboundH, sessions, fpMTLS, forwardproxy.WithEgressGuard(egress), forwardproxy.WithSelf(self))
 		if ferr != nil {
 			fatalf("creating forward proxy: %v", ferr)
 		}
@@ -1290,9 +1327,7 @@ func main() {
 			transparentLn = startTransparentProxy(fpSrv, listeners.takeTCP("transparent-proxy"))
 		}
 	}
-	if ctrlCfg.Socket != "" && vmCtrl == nil {
-		fatalf("vm control: %s is set but the forward proxy role is not enabled", envControlSock)
-	}
+	checkVMControlStarted(ctrlCfg, vmCtrl)
 
 	_ = mtlsMetrics // TODO Phase 2: surface metrics through /stats
 
@@ -1361,6 +1396,11 @@ func main() {
 	if err := listeners.claimed(); err != nil {
 		fatalf("%v", err)
 	}
+	// Every server serves and the VM control socket is bound: a systemd Type=notify unit,
+	// and whatever is ordered After= it, starts now.
+	if err := bootstrap.NotifyReady(); err != nil {
+		slog.Warn("could not tell systemd the proxy is ready", "error", err)
+	}
 
 	sig := <-sigCh
 	stopping := time.Now()
@@ -1370,8 +1410,9 @@ func main() {
 	// open request — and one stream that never ends held it to the 15s deadline, past
 	// launchd's 5s exit timeout, which orphaned this process on its ports. It never covered
 	// the traffic that matters either: a bridged HTTPS tunnel is hijacked, and Shutdown does
-	// not track hijacked connections, so only plain-HTTP requests were ever waited for.
-	drain := !localInstall
+	// not track hijacked connections, so only plain-HTTP requests were ever waited for. A
+	// start from the built-in config stops at once too, as moca's own egress proxy does.
+	drain := !localInstall && builtin == nil
 	slog.Info("shutting down", "signal", sig, "drain", drain)
 
 	// Without a drain only the plugins' Stop is left to bound, and the whole stop has to fit

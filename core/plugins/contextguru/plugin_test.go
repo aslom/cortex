@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	bschemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/rossoctl/accountant"
@@ -170,6 +171,10 @@ func TestConfigure_DefaultPathsIncludeResponses(t *testing.T) {
 
 func TestOnRequest_CompactsAResponsesBody(t *testing.T) {
 	p := configured(t, collapseEngine)
+	// A plugin just configured is inside its cache clock's restart grace: a thread it has not seen
+	// reads as all cached, so its first request is not edited (modes.Tracker, rossoctl/cortex#2277).
+	// This test is about the Responses dialect, so it runs as a process that started two hours ago, past any cache lifetime.
+	p.cache.SetStartedAt(time.Now().Add(-2 * time.Hour).UnixMilli())
 	body := []byte(`{"model":"gpt-5.6","input":[` +
 		`{"type":"message","role":"user","content":"run it"},` +
 		`{"type":"function_call","call_id":"c1","name":"sh","arguments":"{}"},` +
@@ -323,6 +328,30 @@ func TestOnRequest_SentinelHeader_ShortCircuits(t *testing.T) {
 	}
 }
 
+// TestOnRequest_BypassHeader_PassesThroughByteForByte covers cortex#2240: the
+// context-guru proxy and the bifrost adapter both honor x-context-guru-bypass
+// (apply.Bypassed), but Cortex used to ignore it and always ran the pipeline.
+// A caller that sets the header must get its body back unchanged, and the
+// header itself must still be stripped before the request goes upstream.
+func TestOnRequest_BypassHeader_PassesThroughByteForByte(t *testing.T) {
+	p := configured(t, collapseEngine)
+	body := chatBody(bigToolOutput())
+	pctx := inferencePctx("/v1/chat/completions", body)
+	pctx.Headers.Set(apply.BypassHeader, "true")
+	if act := invokeReq(p, pctx); act.Type != pipeline.Continue {
+		t.Fatalf("expected Continue, got %v", act.Type)
+	}
+	if pctx.BodyMutated() {
+		t.Fatal("bypassed request must not be compacted")
+	}
+	if !bytes.Equal(pctx.Body, body) {
+		t.Fatalf("bypassed body changed: got %s, want %s", pctx.Body, body)
+	}
+	if pctx.Headers.Get(apply.BypassHeader) != "" {
+		t.Fatal("x-context-guru-bypass must be stripped before the request goes upstream")
+	}
+}
+
 // TestOnRequest_NoSession_Skips verifies that a request with neither session nor
 // identity is passed through untouched, so sessionless callers can't share one
 // empty engine-store key.
@@ -336,6 +365,48 @@ func TestOnRequest_NoSession_Skips(t *testing.T) {
 	}
 	if pctx.BodyMutated() {
 		t.Fatal("no session identity must skip compaction (store-key isolation)")
+	}
+}
+
+// TestSessionID_ResolvesContextGuruOrder pins issue #2241: Cortex takes the
+// session id in context-guru's documented order. Before the fix, a Pi/OpenCode
+// request (id only in x-context-guru-session) and a Codex request (id only in
+// the session-id header) resolved to "" and skipped compaction, because sessionID
+// read pctx.SessionID and the identity subject only. Now both resolve an id.
+func TestSessionID_ResolvesContextGuruOrder(t *testing.T) {
+	piHeaders := http.Header{}
+	piHeaders.Set(apply.SessionHeader, "pi-sess-1") // x-context-guru-session
+
+	codexHeaders := http.Header{}
+	codexHeaders.Set("User-Agent", "codex_cli_rs/1.0.0 (x)")
+	codexHeaders.Set("session-id", "codex-sess-1")
+
+	cgSession := http.Header{}
+	cgSession.Set(apply.SessionHeader, "explicit-header")
+
+	cases := []struct {
+		name    string
+		headers http.Header
+		pctxSID string
+		body    []byte
+		want    string
+	}{
+		{"pi_x-context-guru-session_header", piHeaders, "", chatBody("x"), "pi-sess-1"},
+		{"codex_session-id_header", codexHeaders, "", chatBody("x"), "codex-sess-1"},
+		// pctx.SessionID (Cortex's A2A contextId / configured id_headers) still wins
+		// when no request carries an explicit x-context-guru-session header: the one
+		// case that worked before must not regress.
+		{"cortex_session_id_preserved", http.Header{}, "cortex-sess", chatBody("x"), "cortex-sess"},
+		// An explicit x-context-guru-session header beats pctx.SessionID.
+		{"explicit_header_beats_cortex_session_id", cgSession, "cortex-sess", chatBody("x"), "explicit-header"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pctx := &pipeline.Context{Headers: tc.headers, SessionID: tc.pctxSID, Body: tc.body}
+			if got := sessionID(pctx); got != tc.want {
+				t.Fatalf("sessionID() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	bschemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/rossoctl/context-guru/apply"
 	cgconfig "github.com/rossoctl/context-guru/config"
 	"github.com/rossoctl/context-guru/dispatch"
 	"github.com/rossoctl/context-guru/keepalive"
@@ -329,6 +330,36 @@ func TestOnFinishHoldsTheCredentialOnlyForATrackedRequest(t *testing.T) {
 	p.OnFinish(t.Context(), bad)
 	if n := heldCount(p); n != 0 {
 		t.Fatalf("held credentials after a 401 = %d, want 0", n)
+	}
+}
+
+// TestOnFinishTracksAPiStyleRequest pins issue #2241's keeper-side half: a
+// Pi/OpenCode request's id arrives only in the x-context-guru-session header,
+// with no pctx.SessionID and no identity. OnFinish must resolve the SAME id
+// OnRequest arrived the keeper on, not a fresh one under a header set that
+// OnRequest's own deferred stripOwnHeaders has, by OnFinish time, already
+// emptied of x-context-guru-session — which would resolve "" and leave the
+// arrival open forever (review finding; see resolvedSessionStateKey).
+func TestOnFinishTracksAPiStyleRequest(t *testing.T) {
+	p := keepAlivePlugin(t)
+	piTurn := func() *pipeline.Context {
+		pctx := finishedPctx(200, pipeline.AgentRoleMain)
+		pctx.SessionID = ""
+		pctx.Headers.Set(apply.SessionHeader, "pi-sess-1")
+		return pctx
+	}
+	// Turn 0 is counted but never tracked (the engine's first-request gate; see
+	// TestOnFinishHoldsTheCredentialOnlyForATrackedRequest).
+	for i := 0; i < 2; i++ {
+		pctx := piTurn()
+		invokeReq(p, pctx)
+		p.OnFinish(t.Context(), pctx)
+	}
+	if n := p.keeper.Stats().Live; n != 1 {
+		t.Fatalf("live entries = %d, want 1", n)
+	}
+	if n := heldCount(p); n != 1 {
+		t.Fatalf("held credentials = %d, want 1", n)
 	}
 }
 
@@ -779,5 +810,53 @@ func TestKeepAliveHoldsNothingForARequestTheRouterRewrote(t *testing.T) {
 	if !pctx.Redirected() || !ok || r.Endpoint != "openai.example" {
 		t.Fatalf("a redirected, untranslated request: redirected=%v recorded=%v endpoint=%q",
 			pctx.Redirected(), ok, r.Endpoint)
+	}
+}
+
+// cachePolicy must give exactly what keepalive.FromConfig gives, for any input: it used to carry
+// its own copy of that mapping, and the copy drifted (cortex#2254). A parked policy came back
+// with every resolved default filled in, instead of only the wait plan and the memory guards;
+// and HeadTTLMinBytes was never zeroed when head_ttl_1h is off.
+func TestCachePolicy_MatchesFromConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cc   cgconfig.CacheConfig
+	}{
+		{"parked, defaults otherwise untouched", cgconfig.CacheConfig{}},
+		{"keep-alive on", cgconfig.CacheConfig{KeepAlive: true}},
+		{"head_ttl_1h on, keep-alive off", cgconfig.CacheConfig{HeadTTL1h: true}},
+		{"keepalive_one_hour_always on, keep-alive off", cgconfig.CacheConfig{KeepAliveOneHourAlways: true}},
+		{"keep-alive on, tuned", cgconfig.CacheConfig{KeepAlive: true, KeepAliveIdleSeconds: 60,
+			KeepAliveMaxPings: 3, HeadTTL1h: true}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := cachePolicy(c.cc)
+			want := keepalive.FromConfig(c.cc)
+			if got != want {
+				t.Errorf("cachePolicy(%+v) = %+v, want %+v (keepalive.FromConfig)", c.cc, got, want)
+			}
+		})
+	}
+}
+
+// A policy with keep-alive, head_ttl_1h and keepalive_one_hour_always all off is parked: it must
+// keep only the wait plan and the memory guards, not every resolved idle/ping/prefix default.
+func TestCachePolicy_ParkedPolicyKeepsOnlyTheWaitPlan(t *testing.T) {
+	pol := cachePolicy(cgconfig.CacheConfig{})
+	if pol.On() {
+		t.Fatalf("a parked CacheConfig must not resolve to an on policy: %+v", pol)
+	}
+	if pol.Idle != 0 || pol.MaxPings != 0 || pol.MinPrefixTokens != 0 || pol.MaxUSDPerPing != 0 {
+		t.Errorf("a parked policy filled in resolved defaults it must not carry: %+v", pol)
+	}
+}
+
+// HeadTTLMinBytes must be zero when head_ttl_1h is off, so a host that never asked for the
+// 1-hour head TTL asks for nothing on every request.
+func TestCachePolicy_HeadTTLMinBytesZeroWhenHeadTTL1hOff(t *testing.T) {
+	pol := cachePolicy(cgconfig.CacheConfig{KeepAlive: true, HeadTTL1h: false})
+	if pol.HeadTTLMinBytes != 0 {
+		t.Errorf("HeadTTLMinBytes = %d, want 0 when head_ttl_1h is off", pol.HeadTTLMinBytes)
 	}
 }

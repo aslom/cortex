@@ -1,8 +1,6 @@
 package contextguru
 
 import (
-	"time"
-
 	bschemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/rossoctl/context-guru/agent"
 	cgcomponents "github.com/rossoctl/context-guru/components"
@@ -30,29 +28,18 @@ import (
 // Configure defaults cache.strategy to "auto" itself when the operator's engine: YAML has no
 // cache: key at all (see injectDefaultCacheStrategy), which is what keeps keep-alive "on by
 // default on every install" true without this function carrying its own default.
+//
+// This used to resolve every field from cache.Resolved() itself, a second copy of
+// keepalive.FromConfig's own mapping (cortex#2254). The copy had drifted: a parked policy
+// (keepalive/head_ttl_1h/keepalive_one_hour_always all off) came back with every resolved
+// default filled in, instead of only the wait plan and the memory guards that FromConfig's doc
+// comment says a parked policy keeps; and HeadTTLMinBytes was never zeroed when head_ttl_1h is
+// off, where FromConfig's own headTTLMin keeps it at zero so a host that never asked for the
+// 1-hour head TTL asks for nothing. FromConfig's doc comment: "Every host that reads the
+// document builds its account policy here, so they all resolve the same defaults." This host
+// now does too; the wrapper stays named so the many call sites below need no further change.
 func cachePolicy(cache cgconfig.CacheConfig) keepalive.Policy {
-	resolved := cache.Resolved()
-	return keepalive.Policy{
-		KeepAlive:            resolved.KeepAlive,
-		Idle:                 time.Duration(resolved.KeepAliveIdleSeconds) * time.Second,
-		OpenAIIdle:           time.Duration(resolved.KeepAliveOpenAIIdleSeconds) * time.Second,
-		MaxPings:             resolved.KeepAliveMaxPings,
-		Idle1h:               time.Duration(resolved.KeepAliveIdleSeconds1h) * time.Second,
-		MaxPings1h:           resolved.KeepAliveMaxPings1h,
-		MaxUSDPerPing:        resolved.KeepAliveMaxUSDPerPing,
-		MaxBodyBytes:         resolved.KeepAliveMaxBodyBytes,
-		MinPrefixTokens:      resolved.KeepAliveMinPrefixTokens,
-		HeadTTL1h:            resolved.HeadTTL1h,
-		HeadTTLMinBytes:      resolved.HeadTTLMinBytes,
-		WaitPlan:             resolved.WaitPlanOn(),
-		OneHourOnWait:        resolved.KeepAliveOneHourOnWait,
-		OneHourRebuildTokens: resolved.KeepAliveOneHourRebuildTokens,
-		OneHourAlways:        resolved.KeepAliveOneHourAlways,
-		ToolWaitMaxPings:     resolved.KeepAliveToolWaitMaxPings,
-		ToolWaitMinPrefix:    resolved.KeepAliveToolWaitMinPrefixTokens,
-		BackgroundExtraPings: resolved.KeepAliveBackgroundExtraPings,
-		HumanExtraPings:      resolved.KeepAliveHumanExtraPings,
-	}
+	return keepalive.FromConfig(cache)
 }
 
 // agentThreadPrefix marks a keeper thread that one named agent owns. It is the core's own form —
@@ -156,15 +143,14 @@ func recordFor(pctx *pipeline.Context, sid string, pol keepalive.Policy, hold fu
 	// Cred is the caller's own credential as an opaque per-process id (credID), so a refusal marks
 	// that credential dead instead of tripping the route for every caller of the endpoint.
 	rec := keepalive.Record{
-		Key:             key,
-		Cred:            credID(pctx.Headers),
-		StartedAt:       pctx.StartedAt,
-		Body:            pctx.Body,
-		Provider:        provider,
-		Endpoint:        pctx.Host,
-		Route:           pctx.Path,
-		Status:          pctx.StatusCode,
-		PrefixRewritten: prefixRewritten(pctx),
+		Key:       key,
+		Cred:      credID(pctx.Headers),
+		StartedAt: pctx.StartedAt,
+		Body:      pctx.Body,
+		Provider:  provider,
+		Endpoint:  pctx.Host,
+		Route:     pctx.Path,
+		Status:    pctx.StatusCode,
 		Usage: keepalive.Usage{FreshInput: int64(inf.InputTokens), CacheRead: int64(inf.CacheReadTokens),
 			CacheWrite: int64(inf.CacheWriteTokens), CacheWrite1h: int64(inf.CacheWrite1hTokens),
 			Output: int64(inf.OutputTokens), StopReason: inf.FinishReason},
@@ -199,25 +185,4 @@ func openTasks(provider bschemas.ModelProvider, body []byte, identity agent.Clie
 		return nil
 	}
 	return &keepalive.TaskCounts{Background: s.OpenBackground, Teammate: s.OpenTeammate}
-}
-
-// prefixRewritten reports whether this request's prefix is not the one the thread sent before: the
-// client's own compaction, or a fork or rewind that continues another thread's history. Either way a
-// cold return here proves nothing about the 1-hour grant (keepalive.Record.PrefixRewritten), so the
-// 1-hour probe (resolveOneHourProbe) must not count it as a failure.
-//
-// The compaction CALL itself is the request that resolves the probe (resolveOneHourProbe runs on
-// the first Record of the probe's key and releases it unconditionally), not the post-compaction
-// request AfterCompaction marks: requestIsCompactionCall covers that call too, or the probe is
-// resolved cold one request early and the post-compaction return proves nothing.
-func prefixRewritten(pctx *pipeline.Context) bool {
-	if requestIsCompactionCall(pctx) {
-		return true
-	}
-	res, ok := requestThread(pctx)
-	if !ok {
-		return false
-	}
-	_, inherits := res.InheritsFrom()
-	return res.AfterCompaction || inherits
 }
