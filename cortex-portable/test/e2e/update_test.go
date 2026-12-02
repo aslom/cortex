@@ -694,3 +694,52 @@ func TestUpdate_SelfUpdateIsAnsweredNotRejected(t *testing.T) {
 		t.Errorf("--self-update got a spelling suggestion rather than an explanation:\n%s", got)
 	}
 }
+
+// TestUpdate_ListSaysWhenTheNewestReleaseIsMissingFromIt.
+//
+// The two endpoints disagree, and for a while. Measured against real GitHub on a release
+// published 70 minutes earlier: /releases/latest redirected to it and the single-release
+// API endpoint returned it with draft=false and five assets, while the releases LIST
+// endpoint omitted it entirely -- with a cache-buster, against a 60-second max-age.
+//
+// That is the exact moment somebody runs --list: just after cutting a release, to check it
+// is there. A silently missing row reads as a broken release or a broken command, so the
+// command has to say which it is. The fake reproduces the split by publishing a release
+// (which sets f.latest, the redirect) and then removing it from f.order (the list).
+func TestUpdate_ListSaysWhenTheNewestReleaseIsMissingFromIt(t *testing.T) {
+	binDir := t.TempDir()
+	bin := build(t, "../../cmd/cortex-portable", "cortex-portable", binDir)
+	f := newFakeReleases(t)
+	releaseBase = f.srv.URL
+	f.publish(t, "v0.10.5-portable.1", false)
+	f.publish(t, "v0.10.5-portable.2", false)
+	// Published, so the redirect names it -- but not in the list, as GitHub's was not.
+	f.order = f.order[:len(f.order)-1]
+
+	work := t.TempDir()
+	installFake(t, filepath.Join(work, "cortex-portable"), "v0.10.5-portable.1")
+
+	out, err := updateCmd(t, bin, work, "--list").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--list failed: %v\n%s", err, out)
+	}
+	got := string(out)
+	if !strings.Contains(got, "missing from the list above") {
+		t.Errorf("--list did not say that the newest release is absent from it, so a release "+
+			"that exists reads as one that does not:\n%s", got)
+	}
+	if !strings.Contains(got, "v0.10.5-portable.2") {
+		t.Errorf("--list did not name the release it could not show:\n%s", got)
+	}
+
+	// And the note must NOT appear when the two agree, or it becomes noise that teaches
+	// people to ignore it.
+	f.order = append(f.order, "v0.10.5-portable.2")
+	out, err = updateCmd(t, bin, work, "--list").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--list failed: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), "missing from the list above") {
+		t.Errorf("--list warned about a stale list when the newest release WAS listed:\n%s", out)
+	}
+}

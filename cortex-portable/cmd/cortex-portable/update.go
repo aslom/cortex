@@ -283,6 +283,36 @@ func updateList() int {
 		fmt.Println()
 	}
 	fmt.Printf("\nyou have %s\n", orDashUpd(installed))
+
+	// Cross-check the list against what `update` would actually install, because the two
+	// come from different GitHub endpoints and they DISAGREE for a while after a release.
+	//
+	// Measured, on a release published 70 minutes earlier: /releases/latest redirected to
+	// it, the single-release API endpoint returned it with draft=false and all five
+	// assets, and the releases LIST endpoint did not contain it at all -- with a
+	// cache-buster and `Cache-Control: no-cache`, against a 60-second max-age. So the
+	// list is eventually consistent and the redirect is not.
+	//
+	// Without this note the command is quietly wrong in the one situation where somebody
+	// is most likely to run it: just after cutting a release, to check it is there. A
+	// missing row reads as a broken release or a broken command, and it is neither.
+	if latest, lerr := release.Latest(); lerr == nil {
+		listed := false
+		for _, r := range rels {
+			if r.Version == latest.Version {
+				listed = true
+				break
+			}
+		}
+		if !listed {
+			fmt.Printf("\nnote: %s is the NEWEST release -- it is what a plain `update` would\n"+
+				"      install -- and it is missing from the list above. That is GitHub's\n"+
+				"      releases list lagging its own /releases/latest redirect, which happens\n"+
+				"      for a while after publishing. The release is real; this list is stale.\n",
+				latest.Version)
+		}
+	}
+
 	fmt.Printf("\n  %s update --to VERSION     install one, including an older one\n", livenames.SelfShort())
 	fmt.Printf("  %s update                  the newest, with a plan and a question\n", livenames.SelfShort())
 	return 0
