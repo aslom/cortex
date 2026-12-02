@@ -110,43 +110,56 @@ if [ ! -w "${TMPDIR:-/tmp}" ]; then
 	echo "note: ${TMPDIR} is being used for temporary files" >&2
 fi
 
-# # The module cache has to be REACHABLE, which is not the same as configured
+# # The module cache: prefer one beside the checkout, and always say which
 #
-# A GOPATH pointing outside the sandbox this project is developed in produces one of the
-# most misleading errors available:
+# A build script for this project must not depend on the state of the developer's
+# personal module cache. Two different failures made that concrete:
 #
-#   no required module provides package github.com/go-jose/go-jose/v4; to add it:
-#       go get github.com/go-jose/go-jose/v4
+#   - A GOPATH the sandbox denies: `go` downloads into a cache it cannot read back and
+#     reports `no required module provides package github.com/go-jose/go-jose/v4; to add
+#     it: go get ...` -- while that module IS in go.mod as an indirect requirement and in
+#     go.sum. Following the advice would edit go.mod to fix a permissions problem.
+#   - A readable but somehow unusable personal cache, which produced the SAME message on
+#     a second run with no downloads at all, while a fresh cache at another path built
+#     the identical tree without complaint.
 #
-# That module IS required -- it is in go.mod as an indirect dependency, and go.sum has
-# it. What actually happened is that `go` downloaded it into a cache the sandbox denies
-# (`Operation not permitted`), could not read it back, and reported the symptom as a
-# missing requirement. Following its advice and running `go get` would edit go.mod for
-# no reason.
+# The second one could not be diagnosed from inside the sandbox -- the cache was
+# unreadable from here -- and it did not need to be: a cache beside the checkout is
+# reproducible, which is what a build command should be. CI has this property for free by
+# starting empty every time.
 #
-# So: ask go where its cache is, check we can actually read it, and fall back to one we
-# can when we cannot. Only when it is unreachable -- a working cache is left alone,
-# because discarding a populated one means re-downloading fifty modules.
-modcache=$("$go_bin" env GOMODCACHE 2>/dev/null || true)
-# The test is "can I create it AND list it", not "-d". When the sandbox denies a path,
-# stat fails, so `[ -d ... ]` is FALSE and a check requiring it skips the very case it
-# was written for -- which is what happened on the first attempt. mkdir -p also keeps a
-# machine whose cache simply does not exist yet from taking the fallback path.
-if [ -n "$modcache" ] && ! { mkdir -p "$modcache" 2>/dev/null && ls "$modcache" >/dev/null 2>&1; }; then
+# Order: an explicit GOMODCACHE from the caller wins, then a usable cache beside the
+# checkout, then whatever go is configured with, then one created under the module. The
+# choice is always printed, so a surprising build is never silent about where its
+# dependencies came from.
+usable_cache() {
+	[ -n "$1" ] && mkdir -p "$1" 2>/dev/null && ls "$1" >/dev/null 2>&1
+}
+
+if [ -n "${GOMODCACHE:-}" ]; then
+	echo "note: module cache $GOMODCACHE (from the environment)" >&2
+else
+	ambient=$("$go_bin" env GOMODCACHE 2>/dev/null || true)
+	picked=""
 	for alt in "$root/../../go/pkg/mod" "$root/../../../go/pkg/mod"; do
-		if [ -d "$alt" ] && ls "$alt" >/dev/null 2>&1; then
-			GOMODCACHE=$(CDPATH= cd -- "$alt" && pwd)
-			export GOMODCACHE
-			echo "note: $modcache cannot be read here; using $GOMODCACHE" >&2
+		if [ -d "$alt" ] && usable_cache "$alt"; then
+			picked=$(CDPATH= cd -- "$alt" && pwd)
 			break
 		fi
 	done
-	if [ "${GOMODCACHE:-}" = "$modcache" ] || [ -z "${GOMODCACHE:-}" ] || [ "${GOMODCACHE:-}" = "$modcache" ]; then
-		GOMODCACHE="$root/.gopath/pkg/mod"
-		mkdir -p "$GOMODCACHE"
-		export GOMODCACHE
-		echo "note: $modcache cannot be read here; using $GOMODCACHE (first build will download)" >&2
+	if [ -z "$picked" ] && usable_cache "$ambient"; then
+		picked="$ambient"
 	fi
+	if [ -z "$picked" ]; then
+		picked="$root/.gopath/pkg/mod"
+		mkdir -p "$picked"
+		echo "note: no usable module cache found; using $picked (this build will download)" >&2
+	fi
+	if [ "$picked" != "$ambient" ]; then
+		echo "note: module cache $picked (go is configured for ${ambient:-none})" >&2
+	fi
+	GOMODCACHE="$picked"
+	export GOMODCACHE
 fi
 
 cd "$root"
