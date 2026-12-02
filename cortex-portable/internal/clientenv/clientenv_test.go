@@ -280,7 +280,19 @@ func TestFind_AcceptsAMatchingServer(t *testing.T) {
 
 	// From an unrelated directory there is no descriptor to pin it, which is allowed
 	// -- the caller then says which directory it is using.
-	tgt, err = Find(t.TempDir(), home)
+	//
+	// The unrelated directory is INSIDE home, and that is the whole point: Find walks
+	// UP, stopping before home, so a sibling of home (which t.TempDir() returns) leaves
+	// the walk unbounded. It then escapes $TMPDIR entirely and can find a real
+	// .cortex-portable belonging to a server the developer is running -- which is
+	// exactly what happened, and the test failed with a message about "another project".
+	// Bounding the walk is what makes this test about Find rather than about whatever
+	// happens to exist above the temp directory.
+	unrelated := filepath.Join(home, "unrelated")
+	if err := os.MkdirAll(unrelated, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tgt, err = Find(unrelated, home)
 	if err != nil {
 		t.Fatalf("Find refused a server when no descriptor was found: %v", err)
 	}

@@ -29,6 +29,7 @@ import (
 // The installed binary is the REAL one, because the half under test -- the stamp, the
 // decision, the swap, the exec -- is all in it.
 func TestRunOffersTheDailyUpdateAndHandsOver(t *testing.T) {
+	requirePortBlock(t)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
 	// The fake dates checksums.txt in 2006, so the 6-hour age rule is satisfied without
@@ -151,6 +152,7 @@ func TestRunOffersTheDailyUpdateAndHandsOver(t *testing.T) {
 // said yes to creating a directory did not say yes to its own executable being replaced,
 // and this is the test that keeps those two apart.
 func TestRunDoesNotUpdateUnattended(t *testing.T) {
+	requirePortBlock(t)
 	f := newFakeReleases(t)
 	releaseBase = f.srv.URL
 	f.publish(t, "v9.9.9-portable.1", false)

@@ -63,14 +63,30 @@ type server struct {
 	log    *strings.Builder
 }
 
+// requirePortBlock skips the test when something already holds the pinned block.
+//
+// It is a function rather than four copies of a dial because the copies disagreed: this
+// check lived only inside start(), so the two tests in selfupdate_test.go that launch the
+// binary directly FAILED instead of skipping when a server was running -- with a message
+// about ports that read like a product bug. AGENTS.md promises a running instance *skips*
+// the port-bound tests; this is what makes that true of all of them.
+//
+// Skipping and not failing, because a developer with their own server up is the normal
+// case, not a broken environment.
+func requirePortBlock(t *testing.T) {
+	t.Helper()
+	if conn, err := net.DialTimeout("tcp", statsProbe, 300*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Skipf("something is already listening on %s; this test needs the 47800-47804 block "+
+			"(read <dir>/cortex-portable.pid and `kill -INT` it, or run this elsewhere)", statsProbe)
+	}
+}
+
 // start runs the server in its own fresh directory under t.TempDir() -- which is
 // inside $TMPDIR -- and waits for health.
 func start(t *testing.T, bin, workDir string, extraArgs ...string) *server {
 	t.Helper()
-	if conn, err := net.DialTimeout("tcp", statsProbe, 300*time.Millisecond); err == nil {
-		_ = conn.Close()
-		t.Skipf("something is already listening on %s; this test needs the 47800-47804 block", statsProbe)
-	}
+	requirePortBlock(t)
 	args := append([]string{"run", "--yes"}, extraArgs...)
 	s := &server{bin: bin, dir: workDir, liveTo: filepath.Join(workDir, dirName), log: &strings.Builder{}}
 	s.cmd = exec.Command(bin, args...)
